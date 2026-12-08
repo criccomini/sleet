@@ -119,10 +119,14 @@ Every mode runs the same pass:
 1. **Watermark.** LIST `manifest/` at the target; the highest id `W` is the
    last committed state. The target manifest boundary is derived from this
    watermark, not an independent progress record.
-2. **Read.** Read the source's latest manifest `L`. If `L = W` there is
-   nothing to commit. Advance the target manifest boundary to `L - 1`,
-   repairing a crash after a prior manifest commit, and continuous mode
-   keeps tailing (step 7).
+2. **Read.** Read the source's latest manifest `L`. Reject clones and a
+   recorded separate WAL store. V2 manifests omit the WAL store location,
+   so check for a WAL object under the source root with an id at least
+   `max(1, L.next_wal_sst_id - 1)`. A writer creates a fence on open,
+   and source GC retains the replay boundary and later WALs.
+   If `L = W`, advance the target manifest boundary to `L - 1` to repair
+   a crash after a prior manifest commit. Continuous mode keeps tailing
+   (step 7).
 3. **Diff.** Enumerate the closure of `L` (§3): `L`'s data objects and
    those of every manifest a live checkpoint in `L` pins. A live checkpoint
    whose pinned manifest is already gone means the checkpoint was deleted

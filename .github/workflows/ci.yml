@@ -82,11 +82,11 @@ jobs:
       - run: cargo test --locked ${{ matrix.args }}
 
   msrv:
-    name: check (rust 1.89)
+    name: check (rust 1.91)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.91.0
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: msrv
