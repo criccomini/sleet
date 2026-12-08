@@ -6,48 +6,70 @@
 //! `compaction-workers` on the top `count` nodes. Removing a node moves
 //! only the pairs it owned; adding one moves only the pairs it now wins.
 //!
-//! The hash and its key encoding are FROZEN, like a wire format:
-//! FNV-1a 64 over `database ++ 0x00 ++ service ++ 0x00 ++ node_id`,
-//! ties broken by node id. Changing either breaks mixed-version fleets;
-//! the golden test below pins them.
+//! Since 0.3.0 the frozen score is SipHash-2-4 with a 128-bit zero key.
+//! Hash the UTF-8 fields in order with one NUL byte between fields.
+//! Rank by descending unsigned score, then ascending node id.
+
+use std::cmp::Reverse;
+use std::hash::Hasher;
+
+use siphasher::sip::SipHasher24;
 
 use crate::config::Service;
 
-const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-const FNV_PRIME: u64 = 0x100000001b3;
+fn service_prefix(database: &str, service: Service) -> SipHasher24 {
+    let mut hash = SipHasher24::new_with_keys(0, 0);
+    hash.write(database.as_bytes());
+    hash.write(b"\0");
+    hash.write(service.as_str().as_bytes());
+    hash.write(b"\0");
+    hash
+}
 
-fn fnv1a64(chunks: &[&[u8]]) -> u64 {
-    let mut h = FNV_OFFSET;
-    for chunk in chunks {
-        for &b in *chunk {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
+fn target_prefix(database: &str, target: &str) -> SipHasher24 {
+    let mut hash = service_prefix(database, Service::Mirror);
+    hash.write(target.as_bytes());
+    hash.write(b"\0");
+    hash
+}
+
+// The smallest tuple has the highest score, then the smallest node ID.
+// hash() finishes a copy of the common prefix with each candidate's bytes.
+fn scored_candidates<'a>(
+    prefix: SipHasher24,
+    candidates: &[&'a str],
+) -> impl Iterator<Item = (Reverse<u64>, &'a str)> {
+    candidates
+        .iter()
+        .map(move |&node| (Reverse(prefix.hash(node.as_bytes())), node))
+}
+
+fn top_candidates<'a>(prefix: SipHasher24, count: usize, candidates: &[&'a str]) -> Vec<&'a str> {
+    let scores = scored_candidates(prefix, candidates);
+    match count {
+        0 => Vec::new(),
+        1 => scores.min().map(|(_, node)| node).into_iter().collect(),
+        _ => {
+            let mut ranked: Vec<_> = scores.collect();
+            if count < ranked.len() {
+                ranked.select_nth_unstable(count);
+                ranked.truncate(count);
+            }
+            ranked.sort_unstable();
+            ranked.into_iter().map(|(_, node)| node).collect()
         }
     }
-    h
 }
 
 /// The frozen score of one candidate node for one `(database, service)`.
 pub fn score(database: &str, service: Service, node_id: &str) -> u64 {
-    fnv1a64(&[
-        database.as_bytes(),
-        b"\0",
-        service.as_str().as_bytes(),
-        b"\0",
-        node_id.as_bytes(),
-    ])
+    service_prefix(database, service).hash(node_id.as_bytes())
 }
 
 /// Candidate node ids ranked best-first for a `(database, service)`.
 /// Callers pass the live nodes offering the service.
 pub fn rank<'a>(database: &str, service: Service, candidates: &[&'a str]) -> Vec<&'a str> {
-    let mut ranked: Vec<(u64, &str)> = candidates
-        .iter()
-        .map(|&n| (score(database, service, n), n))
-        .collect();
-    // Descending by score; ties broken by node id so every node agrees.
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    ranked.into_iter().map(|(_, n)| n).collect()
+    owners(database, service, candidates.len(), candidates)
 }
 
 /// The owners of a `(database, service)`: the top `count` of the
@@ -59,43 +81,31 @@ pub fn owners<'a>(
     count: usize,
     candidates: &[&'a str],
 ) -> Vec<&'a str> {
-    let mut ranked = rank(database, service, candidates);
-    ranked.truncate(count);
-    ranked
+    top_candidates(service_prefix(database, service), count, candidates)
 }
 
 /// The frozen score of one candidate node for one `(database, mirror,
-/// target)` triple. Like [`score`] but with the target name appended:
-/// FNV-1a 64 over `database ++ 0x00 ++ "mirror" ++ 0x00 ++ target ++
-/// 0x00 ++ node_id`. FROZEN like the pair encoding; the golden test
-/// pins it.
+/// target)` triple. The target name goes between "mirror" and the node id.
 pub fn score_target(database: &str, target: &str, node_id: &str) -> u64 {
-    fnv1a64(&[
-        database.as_bytes(),
-        b"\0",
-        Service::Mirror.as_str().as_bytes(),
-        b"\0",
-        target.as_bytes(),
-        b"\0",
-        node_id.as_bytes(),
-    ])
+    target_prefix(database, target).hash(node_id.as_bytes())
 }
 
 /// Candidate node ids ranked best-first for a `(database, mirror,
 /// target)` triple. Callers pass the live nodes offering `mirror`.
 pub fn rank_target<'a>(database: &str, target: &str, candidates: &[&'a str]) -> Vec<&'a str> {
-    let mut ranked: Vec<(u64, &str)> = candidates
-        .iter()
-        .map(|&n| (score_target(database, target, n), n))
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    ranked.into_iter().map(|(_, n)| n).collect()
+    top_candidates(
+        target_prefix(database, target),
+        candidates.len(),
+        candidates,
+    )
 }
 
 /// The owner of a `(database, mirror, target)` triple: the top of the
 /// ranking, or `None` when no live node offers `mirror`.
 pub fn owner_target<'a>(database: &str, target: &str, candidates: &[&'a str]) -> Option<&'a str> {
-    rank_target(database, target, candidates).first().copied()
+    scored_candidates(target_prefix(database, target), candidates)
+        .min()
+        .map(|(_, node)| node)
 }
 
 #[cfg(test)]
@@ -110,15 +120,15 @@ mod tests {
     fn scores_are_frozen() {
         assert_eq!(
             score("s3://b/db", Service::Gc, "sleet-1"),
-            0x0db7953ae9becf63
+            0xbf27ad8679a3112f
         );
         assert_eq!(
             score("s3://b/db", Service::CompactorCoordinator, "sleet-1"),
-            0xf9bc77ef11433076
+            0x43485581717adba0
         );
         assert_eq!(
             score("s3://b/db", Service::CompactionWorkers, "sleet-2"),
-            0xb6c679bdaed44473
+            0xee8b594e24022f45
         );
     }
 
@@ -128,9 +138,7 @@ mod tests {
         let b = rank("s3://b/db", Service::Gc, NODES);
         assert_eq!(a, b);
         assert_eq!(a.len(), NODES.len());
-        // Different services and databases rank independently (not a
-        // property FNV guarantees in general, but these fixed inputs
-        // demonstrate the keys are distinct).
+        // These fixed inputs exercise distinct service and database keys.
         let c = rank("s3://b/db", Service::CompactorCoordinator, NODES);
         let d = rank("s3://b/other", Service::Gc, NODES);
         assert!(a != c || a != d);
@@ -152,17 +160,15 @@ mod tests {
     fn target_scores_are_frozen() {
         assert_eq!(
             score_target("s3://b/db", "dr", "sleet-1"),
-            0xa7057dde1da5335e
+            0xc8042367971dbee4
         );
         assert_eq!(
             score_target("s3://b/db", "backup", "sleet-2"),
-            0x01282b68db71bebf
+            0x82b0ee0bd828c8b5
         );
     }
 
-    /// The triple ranking is deterministic and target-dependent, and a
-    /// pair score never collides with a triple score for the same
-    /// database (the target segment is part of the key).
+    /// The triple ranking is deterministic and includes the target name.
     #[test]
     fn target_ranking_is_deterministic_and_target_dependent() {
         let a = rank_target("s3://b/db", "dr", NODES);

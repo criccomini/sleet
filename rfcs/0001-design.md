@@ -196,8 +196,17 @@ Removing a node moves the assignments it owned. Adding a node moves the
 assignments whose score it now wins. Nodes recompute ownership each heartbeat
 tick from the registry, resolved config, and live node set.
 
-The hash function, key encoding, and tie break are part of the compatibility
-surface. Mixed-version fleets must compute the same owners.
+Starting in 0.3.0, the score is the unsigned 64-bit SipHash-2-4 result
+with both 64-bit key words set to zero. Hash the UTF-8 bytes of the
+canonical database URL, service name, and node ID in order, with a single
+NUL byte between fields and no trailing delimiter. For mirror placement,
+insert the target name between `mirror` and the node ID. Sort by descending
+score, breaking ties by ascending node ID in byte order.
+
+Versions 0.1 and 0.2 use FNV-1a 64 over the same bytes. During an upgrade
+across the 0.3 boundary, nodes can compute different owners from the same
+live set. An assignment can have duplicate owners or none until all nodes
+use the same hash and their views converge.
 
 ## Process model
 
@@ -282,9 +291,9 @@ still owns the assignment.
 
 The daemon recomputes placement on its normal tick and cancels tasks whose
 assignments moved. The wait gives the rival daemon the same opportunity to
-stand down. Mutual fencing can last only while the two nodes disagree about
-ownership, which is bounded by `config_poll` plus one heartbeat tick. The cost
-is a short compaction stall.
+stand down. Once nodes use the same placement hash and observe a stable
+fleet, their views converge within `config_poll` plus one heartbeat tick.
+Repeated fencing can stall compaction while the nodes disagree.
 
 ## Observability
 
@@ -322,7 +331,7 @@ The following formats are stable once a release depends on them:
 - registry file names
 - heartbeat object names
 - service letters
-- rendezvous hash keys and tie break
+- rendezvous hash algorithm, keys, and tie break (since the 0.3 change)
 - JSON schemas generated from config, heartbeat, and CLI response types
 
 The supported Rust facade follows the crate's semantic version. Internal

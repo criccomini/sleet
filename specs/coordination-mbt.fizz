@@ -34,7 +34,7 @@ DBS = ["db1", "db2"]
 # the real frozen hash for the node ids and database URLs the MBT
 # harness uses (tests/mbt), so the model and the real code make
 # identical placement decisions and MBT return values line up.
-RANK = {"db1": ["n3", "n2", "n1"], "db2": ["n1", "n2", "n3"]}
+RANK = {"db1": ["n3", "n2", "n1"], "db2": ["n1", "n3", "n2"]}
 
 role Node:
     # Refresh this node's heartbeat. Every action returns a constant

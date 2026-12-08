@@ -137,6 +137,31 @@ Nodes offering a service must be able to reach every database and destination
 that service might touch. Placement does not know about network reachability
 or credentials.
 
+## Upgrade from 0.1 or 0.2 to 0.3
+
+Version 0.3 changes the placement hash. Expect a one-time reassignment even
+if fleet membership stays the same. When upgrading directly from 0.1, remove
+`heartbeat_bytes` from compaction worker settings in both `sleet.toml` and
+`dbs/*.toml` before starting 0.3. The existing `heartbeat_min_interval`
+setting works in both versions. If you plan to stage configuration changes,
+add `allow_unknown_fields` to `sleet.toml` only after every reader runs 0.3
+or later. Older readers reject the key even when it is set to false.
+
+To avoid mixed-version ownership, stop all 0.1 or 0.2 CLI nodes with
+SIGINT (Ctrl-C on a terminal). For embedded nodes, cancel the shutdown
+token passed to `Fleet::run_node`. Wait for every old process to exit or
+embedded node to return. A clean exit deletes the node's heartbeat. If a
+heartbeat remains, wait until it is at least `node.heartbeat_timeout` old
+before starting the 0.3 nodes. Background services pause during this
+cutover.
+
+During a rolling upgrade, some assignments can run twice or go idle.
+Coordinators can repeatedly fence each other and stall compaction until
+the last older node exits and the live views converge. The `SLEET` column
+in `sleet status` shows each node's reported version. The CLI computes
+owners using its own version's hash, and `Fleet::status` uses the hash in
+the linked Sleet library. Upgrade status clients along with the nodes.
+
 ## Roll config changes
 
 Nodes re-read `sleet.toml` and `dbs/` every `config_poll`. A config change

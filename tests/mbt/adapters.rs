@@ -37,11 +37,25 @@ use tokio::sync::Mutex;
 use super::traits::*;
 
 /// Spec constants, mirrored: node ids by role index, database URLs by
-/// spec name, and the spec's `RANK`, which must equal the real frozen
-/// ranking of these URLs over these nodes (checked at init).
+/// spec name.
 const NODES: [&str; 3] = ["n1", "n2", "n3"];
 const DBS: [(&str, &str); 2] = [("db1", "memory:///dbs/db1"), ("db2", "memory:///dbs/db2")];
-const RANK: [(&str, [&str; 3]); 2] = [("db1", ["n3", "n2", "n1"]), ("db2", ["n1", "n2", "n3"])];
+
+#[test]
+fn coordination_spec_rank_matches_placement() {
+    let spec = include_str!("../../specs/coordination.fizz");
+    let rank = spec
+        .lines()
+        .find_map(|line| line.strip_prefix("RANK = "))
+        .expect("coordination spec defines RANK");
+    let spec_ranks: BTreeMap<&str, Vec<&str>> =
+        serde_json::from_str(rank).expect("RANK is a map of database names to node IDs");
+    let placement_ranks: BTreeMap<_, _> = DBS
+        .into_iter()
+        .map(|(db, url)| (db, placement::owners(url, Service::Gc, NODES.len(), &NODES)))
+        .collect();
+    assert_eq!(spec_ranks, placement_ranks);
+}
 
 /// One fleet under test plus the mirrored model bookkeeping the spec's
 /// guards need (`alive`, `fresh`, `fenced`, `runners`, fault budgets).
@@ -105,18 +119,6 @@ impl Harness {
                 harness.state.warnings
             )));
         }
-        // The spec's RANK must match the real frozen ranking, or every
-        // return comparison below is meaningless.
-        for (db, rank) in RANK {
-            let url = db_url(db);
-            let real = placement::owners(url, Service::Gc, NODES.len(), &NODES);
-            if real != rank {
-                return Err(MbtError::other(format!(
-                    "spec RANK for {db} is {rank:?} but the frozen hash ranks {url} as \
-                     {real:?}; update RANK in specs/coordination.fizz and here"
-                )));
-            }
-        }
         Ok(harness)
     }
 
@@ -157,13 +159,6 @@ impl Harness {
             })
             .collect())
     }
-}
-
-fn db_url(db: &str) -> &'static str {
-    DBS.iter()
-        .find(|(name, _)| *name == db)
-        .map(|(_, url)| *url)
-        .unwrap_or_else(|| panic!("unknown database {db:?}"))
 }
 
 fn str_arg<'a>(args: &'a [Arg], name: &str) -> Result<&'a str, MbtError> {
