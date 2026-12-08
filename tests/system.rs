@@ -47,10 +47,9 @@ async fn poll_until<F: FnMut() -> bool>(what: &str, mut check: F) {
     .await
 }
 
-/// SIGINT is a clean shutdown: the process exits zero and deletes its
-/// heartbeat, handing assignments off immediately.
-#[tokio::test(flavor = "multi_thread")]
-async fn sigint_shuts_down_cleanly_and_deletes_the_heartbeat() {
+/// SIGINT and SIGTERM are clean shutdowns: the process exits zero and
+/// deletes its heartbeat, handing assignments off immediately.
+async fn signal_shuts_down_cleanly(sig: &str) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("fleet")).unwrap();
     let root_url = format!("file://{}/fleet", dir.path().display());
@@ -63,13 +62,24 @@ async fn sigint_shuts_down_cleanly_and_deletes_the_heartbeat() {
     );
     poll_until("heartbeat appears", || heartbeat.exists()).await;
 
-    signal(&node, "-INT");
+    signal(&node, sig);
     let status = node.wait().unwrap();
-    assert!(status.success(), "{status:?}");
+    assert!(status.success(), "{sig}: {status:?}");
     assert!(
         !heartbeat.exists(),
-        "clean shutdown must delete the heartbeat"
+        "{sig}: clean shutdown must delete the heartbeat"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigint_shuts_down_cleanly_and_deletes_the_heartbeat() {
+    signal_shuts_down_cleanly("-INT").await;
+}
+
+/// SIGTERM is what container runtimes and service managers send.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_shuts_down_cleanly_and_deletes_the_heartbeat() {
+    signal_shuts_down_cleanly("-TERM").await;
 }
 
 /// A worker killed with SIGKILL mid-job leaves a claimed entry behind;

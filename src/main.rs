@@ -179,9 +179,8 @@ async fn main() -> ExitCode {
             let shutdown = CancellationToken::new();
             let trigger = shutdown.clone();
             tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    trigger.cancel();
-                }
+                shutdown_signal().await;
+                trigger.cancel();
             });
             match fleet.run_node(options, shutdown).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -267,6 +266,33 @@ fn emit<T: Serialize + Render>(response: &T, format: Format) -> ExitCode {
         ),
     }
     ExitCode::SUCCESS
+}
+
+/// Wait for SIGINT or, on Unix, SIGTERM: the termination signal sent by
+/// container runtimes and service managers. Either starts a clean node
+/// shutdown. If a handler cannot be installed, that signal is not
+/// awaited, and the process keeps its default disposition for it.
+async fn shutdown_signal() {
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
 }
 
 fn fail(e: impl std::fmt::Display) -> ExitCode {

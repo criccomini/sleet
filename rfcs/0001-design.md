@@ -168,8 +168,10 @@ service suffix. Housekeeping deletes any older heartbeat with the same
 `node_id` and a different suffix. If two names are visible for one `node_id`,
 the youngest object wins.
 
-A clean shutdown deletes the heartbeat. Any node may delete heartbeats older
-than `10 * heartbeat_timeout`.
+A clean shutdown cancels owned tasks, waits up to 30 seconds for them to
+stop, then deletes the heartbeat. `sleet run` starts a clean shutdown on
+SIGINT or SIGTERM. Any node may delete heartbeats older than
+`10 * heartbeat_timeout`.
 
 ## Placement
 
