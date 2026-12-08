@@ -178,10 +178,16 @@ async fn main() -> ExitCode {
             };
             let shutdown = CancellationToken::new();
             let trigger = shutdown.clone();
+            // Install handlers before the node starts, so a signal
+            // during startup is not lost to the default disposition.
+            let mut signals = ShutdownSignals::install();
             tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    trigger.cancel();
-                }
+                signals.recv().await;
+                trigger.cancel();
+                // A second signal abandons the clean shutdown.
+                let code = signals.recv().await;
+                eprintln!("error: second shutdown signal, exiting without cleanup");
+                std::process::exit(code);
             });
             match fleet.run_node(options, shutdown).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -267,6 +273,71 @@ fn emit<T: Serialize + Render>(response: &T, format: Format) -> ExitCode {
         ),
     }
     ExitCode::SUCCESS
+}
+
+/// Listeners for SIGINT and, on Unix, SIGTERM: the termination signal
+/// sent by container runtimes and service managers. Either starts a
+/// clean node shutdown. A handler that cannot be installed is logged
+/// and never fires; that signal keeps its default disposition.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    /// Register the OS handlers now. Signals delivered before the
+    /// first `recv` are kept, not lost.
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let install = |kind: SignalKind, name: &str| match signal(kind) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!("failed to install {name} handler: {e}");
+                    None
+                }
+            };
+            Self {
+                interrupt: install(SignalKind::interrupt(), "SIGINT"),
+                terminate: install(SignalKind::terminate(), "SIGTERM"),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Wait for the next signal; returns the conventional exit code
+    /// for dying by it (128 plus the signal number).
+    async fn recv(&mut self) -> i32 {
+        #[cfg(unix)]
+        {
+            async fn next(signal: &mut Option<tokio::signal::unix::Signal>) {
+                // `recv` yields None only if the driver shuts down.
+                let delivered = match signal {
+                    Some(s) => s.recv().await.is_some(),
+                    None => false,
+                };
+                if !delivered {
+                    std::future::pending::<()>().await;
+                }
+            }
+            tokio::select! {
+                _ = next(&mut self.interrupt) => 130,
+                _ = next(&mut self.terminate) => 143,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                tracing::warn!("failed to install Ctrl-C handler: {e}");
+                std::future::pending::<()>().await;
+            }
+            130
+        }
+    }
 }
 
 fn fail(e: impl std::fmt::Display) -> ExitCode {

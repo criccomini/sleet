@@ -113,6 +113,19 @@ Sleet nodes are stateless. To add capacity, start more nodes. To remove
 capacity, stop nodes cleanly so they delete heartbeats. If a node dies, peers
 stop considering it live after `heartbeat_timeout`.
 
+`sleet run` shuts down cleanly on SIGINT or SIGTERM. It cancels owned tasks,
+waits up to 30 seconds for them to stop, then deletes its heartbeat and exits
+zero. A process killed before that (for example, by a service manager stop
+timeout shorter than 30 seconds plus one heartbeat DELETE) leaves its
+heartbeat to expire after `heartbeat_timeout`. A second SIGINT or SIGTERM
+during shutdown exits immediately with the same effect.
+
+A mirror task observes cancellation only between loop iterations and while
+waiting for a `--max-mirror-jobs` slot. An in-progress iteration (a sync pass,
+any prune that follows it, and for continuous targets the WAL tail step) runs
+to completion first. One that outlasts the 30-second wait stops when the
+process exits; its pin checkpoint on the source expires on its own.
+
 For heterogeneous fleets:
 
 - run CPU-heavy machines with `--services compaction-workers`
