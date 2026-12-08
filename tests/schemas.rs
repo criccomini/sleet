@@ -3,7 +3,6 @@
 
 use jsonschema::Validator;
 use sleet::config::Service;
-use sleet::config::{DatabaseConfig, SleetConfig};
 use sleet::heartbeat::{Heartbeat, ServiceSummary};
 
 fn schema(file: &str) -> serde_json::Value {
@@ -36,9 +35,8 @@ fn example(file: &str) -> String {
 
 #[test]
 fn example_sleet_toml_validates_against_the_config_schema() {
-    let config: SleetConfig = toml::from_str(&example("sleet.toml")).unwrap();
-    let doc = serde_json::to_value(&config).unwrap();
-    assert_valid(&validator("config.schema.json"), &doc);
+    let config: serde_json::Value = toml::from_str(&example("sleet.toml")).unwrap();
+    assert_valid(&validator("config.schema.json"), &config);
 }
 
 #[test]
@@ -53,8 +51,18 @@ fn example_db_toml_validates_against_the_database_defs_entry() {
         root.as_object_mut().unwrap().remove(key);
     }
     let validator = jsonschema::validator_for(&root).expect("schema compiles");
-    let db: DatabaseConfig = toml::from_str(&example("db.toml")).unwrap();
-    assert_valid(&validator, &serde_json::to_value(&db).unwrap());
+    let db: serde_json::Value = toml::from_str(&example("db.toml")).unwrap();
+    assert_valid(&validator, &db);
+}
+
+#[test]
+fn config_schema_rejects_typos_even_during_rollout() {
+    let schema = validator("config.schema.json");
+    let doc = serde_json::json!({
+        "allow_unknown_fields": true,
+        "database": {"gc": {"wal": {"dry_rnu": true}}}
+    });
+    assert!(!schema.is_valid(&doc));
 }
 
 #[test]

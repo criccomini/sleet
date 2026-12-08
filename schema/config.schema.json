@@ -4,6 +4,10 @@
   "description": "The fleet config: `sleet.toml` at the fleet root.",
   "type": "object",
   "properties": {
+    "allow_unknown_fields": {
+      "description": "Accept unrecognized fields in fleet and database files during a\nmixed-version rollout. Known settings are always validated.",
+      "type": "boolean"
+    },
     "database": {
       "description": "Service settings applied to every database; a `dbs/<db>.toml`\nfile overrides them per field.",
       "$ref": "#/$defs/DatabaseConfig",

@@ -135,7 +135,7 @@ proptest! {
             db_services.or(fleet_services).unwrap_or_else(|| Service::ALL.to_vec());
         prop_assert_eq!(resolved.services, expected_services);
 
-        let expected_min_age = db_min_age.map_or(300, |s| s);
+        let expected_min_age = db_min_age.unwrap_or(300);
         prop_assert_eq!(
             resolved.gc.manifest.min_age,
             Duration::from_secs(expected_min_age)

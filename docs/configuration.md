@@ -127,7 +127,7 @@ Most GC blocks configure a resource directory with `enabled`, `interval`,
 
 Sleet rejects invalid config when it reads it. The main rules are:
 
-- unknown fields are errors
+- unknown fields are errors by default
 - duplicate service names are errors
 - `node.heartbeat_interval` must be greater than zero
 - `node.heartbeat_interval` must be less than `node.heartbeat_timeout`
@@ -139,6 +139,37 @@ Sleet rejects invalid config when it reads it. The main rules are:
 
 If a running node fails to read a new config or registry view, it keeps the
 last good view and reports a warning through logs and status.
+
+## Rolling upgrades and rollbacks
+
+By default, a misspelled key fails validation. To stage optional fields
+during a rolling upgrade, set `allow_unknown_fields = true` at the top of
+`sleet.toml`, before any table header. This applies to both fleet policy
+and registry files. Each reader applies the fields it recognizes and
+reports a warning for each field it skips. The daemon logs these warnings
+when it parses the file. `sleet status` reports them from the version of
+the CLI running the command.
+
+1. Upgrade every reader (nodes, CLI tools and embedded clients) to a
+   release that recognizes `allow_unknown_fields` before adding the flag.
+   Use `sleet status` to check node versions.
+2. Enable the flag and wait for nodes to poll the policy before staging
+   changes in registry files. Validate the proposed TOML against the
+   schema from the release that introduces the fields. This catches
+   typos even with the flag enabled.
+3. Stage only fields whose absence preserves acceptable behavior. During
+   the rollout, older nodes run with their existing settings whenever they
+   own an assignment. Wait for all readers to support a setting before
+   relying on it, especially for placement or deletion policy.
+4. After all readers recognize the fields, remove the flag to resume strict
+   checking. For a rollback to a release that supports the flag, enable it
+   again before downgrading if newer optional fields will stay in storage.
+   To roll back to a release that predates the flag, remove the newer
+   fields from both file types and then remove the flag before downgrading.
+
+New values of existing fields, such as service names or mirror modes, must
+be understood by every reader before use. Restore values the older release
+understands before rolling it back.
 
 ## URL schemes
 

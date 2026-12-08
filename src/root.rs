@@ -232,7 +232,7 @@ pub struct FleetState {
 }
 
 /// The `config_poll` loop's read state: last-good config plus per-file
-/// ETag caches so unchanged bodies are never re-fetched.
+/// ETag caches keyed by the policy used to parse each registry file.
 #[derive(Default)]
 pub struct ConfigPoller {
     config_etag: Option<String>,
@@ -245,6 +245,7 @@ pub struct ConfigPoller {
 }
 
 struct CachedFile {
+    allow_unknown_fields: bool,
     etag: Option<String>,
     config: Option<DatabaseConfig>,
 }
@@ -296,9 +297,14 @@ impl ConfigPoller {
         };
         match std::str::from_utf8(&body)
             .map_err(|e| e.to_string())
-            .and_then(|s| config::parse_config(s).map_err(|e| e.to_string()))
+            .and_then(|s| config::read_config(s).map_err(|e| e.to_string()))
         {
-            Ok(config) => {
+            Ok((config, unknown)) => {
+                warnings.extend(
+                    unknown
+                        .iter()
+                        .map(|field| format!("{path}: ignoring {field}")),
+                );
                 self.config = config;
                 self.config_etag = etag;
             }
@@ -369,8 +375,9 @@ impl ConfigPoller {
     }
 
     /// The effective `DatabaseConfig` for one registry file: empty files
-    /// never need a GET, unchanged ETags reuse the cache, unparseable
-    /// bodies keep their last good version or disable the database.
+    /// never need a GET. Matching ETags reuse the cache under the same
+    /// parsing policy. Invalid files keep their last good version or
+    /// disable the database.
     async fn file_config(
         &mut self,
         root: &FleetRoot,
@@ -384,6 +391,7 @@ impl ConfigPoller {
         if let Some(cached) = self.files.get(name)
             && cached.etag.is_some()
             && cached.etag == meta.e_tag
+            && cached.allow_unknown_fields == self.config.allow_unknown_fields
             && let Some(config) = &cached.config
         {
             return config.clone();
@@ -395,12 +403,18 @@ impl ConfigPoller {
         let parsed = body
             .map_err(|e| e.to_string())
             .and_then(|b| String::from_utf8(b.to_vec()).map_err(|e| e.to_string()))
-            .and_then(|s| config::parse_database(&self.config, &s).map_err(|e| e.to_string()));
+            .and_then(|s| config::read_database(&self.config, &s).map_err(|e| e.to_string()));
         match parsed {
-            Ok(db) => {
+            Ok((db, unknown)) => {
+                warnings.extend(
+                    unknown
+                        .iter()
+                        .map(|field| format!("{}: ignoring {field}", meta.location)),
+                );
                 self.files.insert(
                     name.to_string(),
                     CachedFile {
+                        allow_unknown_fields: self.config.allow_unknown_fields,
                         etag: meta.e_tag.clone(),
                         config: Some(db.clone()),
                     },
@@ -521,9 +535,69 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn staged_fields_survive_reload_and_rollback() {
+        let root = root();
+        let url = "s3://b/db";
+        let db_path = root.database_path(url);
+        let mut poller = ConfigPoller::default();
+        put(&root, &db_path, "services = []").await;
+        poller.poll(&root).await;
+
+        // This reader implements the rollout policy and predates the staged
+        // settings. It still applies changes to known fields in both files.
+        let fleet = "allow_unknown_fields = true\n[node]\nconfig_poll = '5s'\nfuture = 1";
+        let db = "services = ['gc']\n[gc.wal]\ndry_run = true\n[gc.wal.future]\nx = 2";
+        put(&root, &root.config_path(), fleet).await;
+        put(&root, &db_path, db).await;
+        // The running reader and a freshly rolled-back reader see the same
+        // settings without rewriting either document.
+        for reader in [&mut poller, &mut ConfigPoller::default()] {
+            let state = reader.poll(&root).await;
+            assert_eq!(state.config.node.config_poll.0, Duration::from_secs(5));
+            let resolved = state.config.resolve(Some(&state.databases[url]));
+            assert_eq!(resolved.services, vec![Service::Gc]);
+            assert!(resolved.gc.wal.dry_run);
+            assert!(
+                state
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("sleet.toml: ignoring unknown field `node.future`"))
+            );
+            assert!(state.warnings.iter().any(|w| w.contains(&format!(
+                "{db_path}: ignoring unknown field `gc.wal.future`"
+            ))));
+        }
+
+        // Restoring strict mode must recheck the same cached override even
+        // if its ETag is unchanged. Existing invalid-file semantics apply.
+        put(&root, &root.config_path(), "").await;
+        let state = poller.poll(&root).await;
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|w| w.contains("gc.wal.future") && w.contains("keeping last good"))
+        );
+        let cold = ConfigPoller::default().poll(&root).await;
+        assert!(
+            cold.config
+                .resolve(Some(&cold.databases[url]))
+                .services
+                .is_empty()
+        );
+
+        put(&root, &db_path, "services = ['gc']").await;
+        let state = poller.poll(&root).await;
+        assert!(state.warnings.is_empty());
+        assert_eq!(
+            state.config.resolve(Some(&state.databases[url])).services,
+            vec![Service::Gc]
+        );
+    }
+
     /// The design's read-cost promise: empty registry files are never
-    /// fetched, and override files are fetched only when their ETag
-    /// changes.
+    /// fetched, and under a fixed policy only changed overrides are fetched.
     #[tokio::test]
     async fn poller_never_refetches_unchanged_bodies() {
         use crate::testing::{Op, TestStore};

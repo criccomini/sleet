@@ -4,6 +4,8 @@ All notable changes to Sleet are documented in this file.
 
 ## Unreleased
 
+- Allow fleets to stage optional config fields across mixed versions with
+  `allow_unknown_fields` in `sleet.toml`. Strict checking remains the default.
 - Add a checksum-verified installer for prebuilt Linux and macOS CLI releases.
 - Upgrade SlateDB to 0.15.0. Compaction workers now use
   `heartbeat_interval`; `heartbeat_min_interval` remains a config alias, and

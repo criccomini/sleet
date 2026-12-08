@@ -101,9 +101,34 @@ fn empty_services_disables_a_database() {
 
 #[test]
 fn unknown_fields_are_rejected() {
-    assert!(toml::from_str::<SleetConfig>("[node]\ntimeout = \"30s\"").is_err());
-    assert!(toml::from_str::<SleetConfig>("[database.gc]\nwals = {}").is_err());
-    assert!(toml::from_str::<DatabaseConfig>("url = \"s3://b/db\"").is_err());
+    assert!(config::parse_config("[node]\ntimeout = \"30s\"").is_err());
+    assert!(config::parse_config("[database.gc]\nwals = {}").is_err());
+    assert!(config::parse_database(&SleetConfig::default(), "url = \"s3://b/db\"").is_err());
+}
+
+#[test]
+fn rollout_keeps_known_field_validation() {
+    let flag = "allow_unknown_fields = true";
+    for invalid in [
+        "[node]\nconfig_poll = 1",
+        "[node]\nheartbeat_timeout = '0s'",
+        "[database]\nservices = ['future-service']",
+        "[database]\nservices = ['gc', 'gc']",
+        "[node",
+    ] {
+        assert!(config::parse_config(&format!("{flag}\nfuture = 1\n{invalid}")).is_err());
+    }
+
+    let fleet = config(&format!(
+        "{flag}\n[database.compactor-coordinator.scheduler]\nmin_compaction_sources = 6"
+    ));
+    for invalid in [
+        "services = ['future-service']",
+        "[mirror.targets.backup]\nurl = 'gs://b/db'\nmode = 'future-mode'",
+        "[compactor-coordinator.scheduler]\nmax_compaction_sources = 4",
+    ] {
+        assert!(config::parse_database(&fleet, &format!("future = 1\n{invalid}")).is_err());
+    }
 }
 
 #[test]

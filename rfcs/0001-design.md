@@ -128,7 +128,7 @@ The loader checks constraints the schema cannot express, including:
 Nodes reread `sleet.toml` and list `dbs/` every `config_poll`. A node that
 cannot read the new view keeps the last valid one. Registry listings include
 size and ETag, so nodes do not fetch empty registry files and refetch override
-files only when their ETag changes.
+files when their ETag or the unknown-field policy changes.
 
 ## Heartbeats
 
@@ -326,8 +326,16 @@ The supported Rust facade follows the crate's semantic version. Internal
 protocol modules and test seams are not part of that compatibility surface.
 
 New heartbeat body fields are compatible because readers ignore unknown
-fields. Config parsing rejects unknown fields, so removing or renaming a
-config field requires a migration.
+fields. Config compatibility is defined per field. New optional fields
+must preserve existing behavior when absent. Fleet and registry readers
+reject unknown fields by default. Setting `allow_unknown_fields` to true
+at the root of `sleet.toml` makes both readers skip unknown fields and
+report their paths. Known fields retain their type and semantic checks. The
+release schema always describes the fields that release recognizes.
+
+New enum values, changes to a field's type or meaning, and removal of a
+field require a migration. A renamed field may retain the old spelling
+as an alias during migration.
 
 ## Future work
 
