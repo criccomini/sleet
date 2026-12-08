@@ -599,8 +599,8 @@ pub struct ResolvedGc {
 }
 
 impl Default for ResolvedGc {
-    /// SlateDB `GarbageCollectorOptions` defaults: every directory enabled
-    /// at `interval=60s`, `min_age=300s`; WAL fence GC in dry-run.
+    /// Sleet runs GC every 60s with a 300s minimum age for deletions.
+    /// WAL fence GC runs in dry-run mode.
     fn default() -> Self {
         let dir = ResolvedGcDirectory::default();
         Self {

@@ -131,6 +131,7 @@ async fn pass_once(
                 url: source.url.clone(),
             })?;
     layout::check_source(&source.url, &head)?;
+    layout::check_source_wal(source, &head).await?;
     if let Some(w) = &watermark {
         if w.id() > head.id() {
             return Err(MirrorError::Diverged {

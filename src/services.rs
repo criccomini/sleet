@@ -209,18 +209,17 @@ pub fn coordinator_options(resolved: &ResolvedCoordinator) -> CompactorOptions {
         min_compaction_sources: resolved.scheduler.min_compaction_sources as usize,
         max_compaction_sources: resolved.scheduler.max_compaction_sources as usize,
         include_size_threshold: resolved.scheduler.include_size_threshold,
+        ..Default::default()
     };
     CompactorOptions {
         poll_interval: resolved.poll_interval,
         manifest_update_timeout: resolved.manifest_update_timeout,
         max_concurrent_compactions: resolved.max_concurrent_compactions as usize,
-        enable_trivial_move: false,
         scheduler_options: scheduler.into(),
         worker: None,
-        metric_level: None,
         commit_compacted_interval: resolved.commit_compacted_interval,
         worker_heartbeat_timeout: resolved.worker_heartbeat_timeout,
-        object_store_max_retries: None,
+        ..Default::default()
     }
 }
 
@@ -236,7 +235,7 @@ pub fn worker_options(resolved: &ResolvedWorkers) -> CompactionWorkerOptions {
         max_subcompactions: resolved.max_subcompactions as usize,
         min_filter_keys: resolved.min_filter_keys,
         compression_codec: resolved.compression_codec.map(codec),
-        metric_level: None,
+        ..Default::default()
     }
 }
 
