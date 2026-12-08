@@ -41,7 +41,7 @@ use super::traits::*;
 /// ranking of these URLs over these nodes (checked at init).
 const NODES: [&str; 3] = ["n1", "n2", "n3"];
 const DBS: [(&str, &str); 2] = [("db1", "memory:///dbs/db1"), ("db2", "memory:///dbs/db2")];
-const RANK: [(&str, [&str; 3]); 2] = [("db1", ["n3", "n2", "n1"]), ("db2", ["n1", "n2", "n3"])];
+const RANK: [(&str, [&str; 3]); 2] = [("db1", ["n3", "n2", "n1"]), ("db2", ["n1", "n3", "n2"])];
 
 /// One fleet under test plus the mirrored model bookkeeping the spec's
 /// guards need (`alive`, `fresh`, `fenced`, `runners`, fault budgets).

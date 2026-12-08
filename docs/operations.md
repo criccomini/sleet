@@ -124,6 +124,19 @@ Nodes offering a service must be able to reach every database and destination
 that service might touch. Placement does not know about network reachability
 or credentials.
 
+## Upgrade from 0.1 or 0.2 to 0.3
+
+Version 0.3 changes the placement hash. Expect a one-time reassignment even
+if the fleet membership stays the same. To avoid mixed-version ownership,
+stop all older Sleet nodes before starting the 0.3 nodes. Background
+services pause during the cutover.
+
+During a rolling upgrade, some assignments can run twice or go idle.
+Coordinators can repeatedly fence each other and stall compaction. These
+conditions can persist until the last older node exits and the live views
+converge. During the rollout, `sleet status` shows the owners computed by
+the version of the CLI you run.
+
 ## Roll config changes
 
 Nodes re-read `sleet.toml` and `dbs/` every `config_poll`. A config change

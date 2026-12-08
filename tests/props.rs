@@ -1,7 +1,7 @@
 //! Property-based tests: registry naming, placement invariants, and
 //! config resolution as field-wise last-writer-wins.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use proptest::prelude::*;
@@ -34,6 +34,45 @@ fn node_ids() -> impl Strategy<Value = Vec<String>> {
 
 fn service() -> impl Strategy<Value = Service> {
     prop::sample::select(Service::ALL.to_vec())
+}
+
+#[test]
+fn sequential_node_ids_share_placement_evenly() {
+    const DATABASES: usize = 10_000;
+    for (prefix, ids, width) in [
+        ("sleet", 1..4, 1),
+        ("sleet", 0..9, 1),
+        ("sleet", 0..20, 2),
+        ("node", 1..11, 1),
+    ] {
+        let nodes: Vec<_> = ids.map(|id| format!("{prefix}-{id:0width$}")).collect();
+        let candidates: Vec<_> = nodes.iter().map(String::as_str).collect();
+        let expected = DATABASES / candidates.len();
+
+        for service in [Service::Gc, Service::Mirror] {
+            let mut counts: BTreeMap<_, _> =
+                candidates.iter().map(|&node| (node, 0usize)).collect();
+            for id in 0..DATABASES {
+                let db = format!("s3://bucket/db-{id}");
+                let owner = if service == Service::Mirror {
+                    placement::owner_target(&db, "dr", &candidates).unwrap()
+                } else {
+                    placement::owners(&db, service, 1, &candidates)[0]
+                };
+                *counts.get_mut(owner).unwrap() += 1;
+            }
+
+            // Allow 20% either side of an even share. With 20 nodes the
+            // previous hash starved some nodes and gave others 5x their share.
+            for (node, count) in counts {
+                assert!(
+                    count.abs_diff(expected) <= expected / 5,
+                    "{node} owns {count} {} assignments, expected about {expected}",
+                    service.as_str()
+                );
+            }
+        }
+    }
 }
 
 proptest! {
@@ -135,7 +174,7 @@ proptest! {
             db_services.or(fleet_services).unwrap_or_else(|| Service::ALL.to_vec());
         prop_assert_eq!(resolved.services, expected_services);
 
-        let expected_min_age = db_min_age.map_or(300, |s| s);
+        let expected_min_age = db_min_age.unwrap_or(300);
         prop_assert_eq!(
             resolved.gc.manifest.min_age,
             Duration::from_secs(expected_min_age)

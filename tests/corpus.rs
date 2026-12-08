@@ -9,9 +9,13 @@
 //! - `registry-names.tsv`: `canonical-url <tab> file_name`; the
 //!   current encoder must produce and decode the same names.
 //! - `placement-scores.tsv`: `canonical-url <tab> service <tab> node
-//!   <tab> hex`; the current hash must produce identical scores.
-//!   Canonical URLs, because placement only ever hashes registry keys,
-//!   which are canonicalized on load.
+//!   <tab> hex` for each candidate.
+//! - `mirror-target-scores.tsv` records the same columns with the mirror
+//!   target name in the service column.
+//! - `mirror-layout.tsv` records the object names at a mirror target.
+//!
+//! Sleet 0.3.0 changed the placement hash. The earlier corpus still
+//! covers registry names, heartbeat bodies, config, and mirror layout.
 //!
 //! Cut a new corpus directory at each release with:
 //!
@@ -40,7 +44,7 @@ const SAMPLE_URLS: &[&str] = &[
 fn sample_heartbeat() -> Heartbeat {
     Heartbeat::new(
         "sleet-1",
-        "0.14.1",
+        sleet::SLATEDB_VERSION,
         vec![
             ServiceSummary {
                 service: Service::Gc,
@@ -138,14 +142,19 @@ fn corpus_of_every_release_still_parses() {
     if std::env::var_os("UPDATE_CORPUS").is_some() {
         generate();
     }
-    let mut versions = 0;
-    for entry in std::fs::read_dir(corpus_root()).expect("corpus exists") {
+    let root = corpus_root();
+    for version in ["v0.1.0", "v0.3.0"] {
+        assert!(root.join(version).is_dir(), "missing corpus for {version}");
+    }
+    for entry in std::fs::read_dir(root).expect("corpus exists") {
         let dir = entry.unwrap().path();
         if !dir.is_dir() {
             continue;
         }
-        versions += 1;
-        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let read = |name: &str| {
+            let path = dir.join(name);
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"))
+        };
 
         let heartbeat: Heartbeat = serde_json::from_str(&read("heartbeat.json"))
             .unwrap_or_else(|e| panic!("{dir:?} heartbeat: {e}"));
@@ -166,7 +175,39 @@ fn corpus_of_every_release_still_parses() {
             );
         }
 
-        for line in read("placement-scores.tsv").lines() {
+        for line in read("mirror-layout.tsv").lines() {
+            use sleet::mirror::layout;
+            let (kind, name) = line.split_once('\t').unwrap();
+            let (dirname, file) = name.split_once('/').unwrap();
+            let regenerated = match kind {
+                "manifest" => {
+                    let id = layout::parse_manifest_name(file).unwrap();
+                    layout::manifest_rel(id)
+                }
+                "wal" => {
+                    let id = layout::parse_wal_name(file).unwrap();
+                    layout::wal_rel(id)
+                }
+                "compacted" => {
+                    let ulid = layout::parse_compacted_name(file).unwrap();
+                    layout::compacted_rel(&ulid)
+                }
+                other => panic!("unknown layout kind {other:?} in corpus"),
+            };
+            assert_eq!(
+                regenerated, name,
+                "{dir:?}: the frozen {kind} name format changed"
+            );
+            assert_eq!(name, format!("{dirname}/{file}"));
+        }
+
+        // The v0.1.0 corpus records scores from the retired FNV-1a hash.
+        if dir.ends_with("v0.1.0") {
+            continue;
+        }
+        let scores = read("placement-scores.tsv");
+        assert!(!scores.is_empty(), "{dir:?}: empty placement-scores.tsv");
+        for line in scores.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
             let (url, service, node, hex) = (fields[0], fields[1], fields[2], fields[3]);
             let want = u64::from_str_radix(hex, 16).unwrap();
@@ -177,48 +218,20 @@ fn corpus_of_every_release_still_parses() {
             );
         }
 
-        // Releases cut before mirroring have no layout names.
-        if let Ok(lines) = std::fs::read_to_string(dir.join("mirror-layout.tsv")) {
-            use sleet::mirror::layout;
-            for line in lines.lines() {
-                let (kind, name) = line.split_once('\t').unwrap();
-                let (dirname, file) = name.split_once('/').unwrap();
-                let regenerated = match kind {
-                    "manifest" => {
-                        let id = layout::parse_manifest_name(file).unwrap();
-                        layout::manifest_rel(id)
-                    }
-                    "wal" => {
-                        let id = layout::parse_wal_name(file).unwrap();
-                        layout::wal_rel(id)
-                    }
-                    "compacted" => {
-                        let ulid = layout::parse_compacted_name(file).unwrap();
-                        layout::compacted_rel(&ulid)
-                    }
-                    other => panic!("unknown layout kind {other:?} in corpus"),
-                };
-                assert_eq!(
-                    regenerated, name,
-                    "{dir:?}: the frozen {kind} name format changed"
-                );
-                assert_eq!(name, format!("{dirname}/{file}"));
-            }
-        }
-
-        // Releases cut before mirroring have no triple scores.
-        if let Ok(lines) = std::fs::read_to_string(dir.join("mirror-target-scores.tsv")) {
-            for line in lines.lines() {
-                let fields: Vec<&str> = line.split('\t').collect();
-                let (url, target, node, hex) = (fields[0], fields[1], fields[2], fields[3]);
-                let want = u64::from_str_radix(hex, 16).unwrap();
-                assert_eq!(
-                    placement::score_target(url, target, node),
-                    want,
-                    "{dir:?}: the frozen triple hash changed for {url} {target} {node}"
-                );
-            }
+        let scores = read("mirror-target-scores.tsv");
+        assert!(
+            !scores.is_empty(),
+            "{dir:?}: empty mirror-target-scores.tsv"
+        );
+        for line in scores.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let (url, target, node, hex) = (fields[0], fields[1], fields[2], fields[3]);
+            let want = u64::from_str_radix(hex, 16).unwrap();
+            assert_eq!(
+                placement::score_target(url, target, node),
+                want,
+                "{dir:?}: the frozen triple hash changed for {url} {target} {node}"
+            );
         }
     }
-    assert!(versions >= 1, "corpus must hold at least one release");
 }
