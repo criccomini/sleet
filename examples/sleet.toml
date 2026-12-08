@@ -7,7 +7,7 @@ heartbeat_timeout = "30s"
 config_poll = "1m"
 
 # Applied to every registered database; a dbs/<db>.toml file overrides
-# any field per database. Unset fields use SlateDB's defaults.
+# any field per database. Unset fields use Sleet's defaults.
 [database]
 services = ["gc", "compactor-coordinator", "compaction-workers"]
 

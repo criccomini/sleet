@@ -7,6 +7,8 @@ All notable changes to Sleet are documented in this file.
 - In 0.3.0, placement uses SipHash-2-4 to distribute assignments across
   sequential node IDs. Upgrading from 0.1 or 0.2 reshuffles ownership.
   For rollout behavior, see the [upgrade guide](docs/operations.md#upgrade-from-01-or-02-to-03).
+- Upgrade SlateDB from 0.15.0 to 0.18.1. Building Sleet now requires Rust
+  1.91 or later. Sleet keeps its 60s default GC interval.
 
 ## 0.2.0 - 2026-07-30
 

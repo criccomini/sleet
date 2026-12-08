@@ -36,8 +36,9 @@ fn empty_config_resolves_to_builtin_defaults() {
     assert_eq!(r.services, Service::ALL.to_vec());
     // Mirror runs by default but is a no-op with zero targets.
     assert!(r.mirror.targets.is_empty());
-    // SlateDB GC defaults; WAL fence GC dry-runs.
+    // Sleet runs directory GC and clone detach every minute.
     assert_eq!(r.gc.manifest.interval, Duration::from_secs(60));
+    assert_eq!(r.gc.detach.interval, Duration::from_secs(60));
     assert_eq!(r.gc.manifest.min_age, Duration::from_secs(300));
     assert!(!r.gc.manifest.dry_run);
     assert!(r.gc.wal_fence.dry_run);

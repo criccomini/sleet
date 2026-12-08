@@ -2,7 +2,7 @@
   "version": 1,
   "node_id": "sleet-1",
   "sleet_version": "0.3.0",
-  "slatedb_version": "0.15.0",
+  "slatedb_version": "0.18.1",
   "services": [
     {
       "service": "gc",
