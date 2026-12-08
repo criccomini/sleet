@@ -143,7 +143,9 @@ Version 0.3 changes the placement hash. Expect a one-time reassignment even
 if fleet membership stays the same. When upgrading directly from 0.1, remove
 `heartbeat_bytes` from compaction worker settings in both `sleet.toml` and
 `dbs/*.toml` before starting 0.3. The existing `heartbeat_min_interval`
-setting works in both versions.
+setting works in both versions. If you plan to stage configuration changes,
+add `allow_unknown_fields` to `sleet.toml` only after every reader runs 0.3
+or later. Older readers reject the key even when it is set to false.
 
 To avoid mixed-version ownership, stop all 0.1 or 0.2 CLI nodes with
 SIGINT (Ctrl-C on a terminal). For embedded nodes, cancel the shutdown

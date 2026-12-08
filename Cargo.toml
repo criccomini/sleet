@@ -52,6 +52,7 @@ tracing = "0.1.44"
 uuid = "1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional = true }
 url = "2.5.8"
+serde_ignored = "0.1"
 
 [dev-dependencies]
 criterion = "0.8.2"

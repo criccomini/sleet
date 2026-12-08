@@ -748,6 +748,15 @@ mod tests {
         node.reconcile(&mut tasks, owned.clone(), &fleet);
         assert!(!first_token.is_cancelled());
 
+        // A staged field only changes the parsing policy, so ownership and
+        // the task's resolved settings stay the same.
+        let mut staged = state(&[]);
+        staged.config =
+            crate::config::parse_config("allow_unknown_fields = true\nfuture = 1").unwrap();
+        let staged_owned = HashMap::from([(key.clone(), Arc::new(staged.config.resolve(None)))]);
+        node.reconcile(&mut tasks, staged_owned, &staged);
+        assert!(!first_token.is_cancelled());
+
         // Changed resolved config: the task restarts.
         let mut changed = SleetConfig::default().resolve(None);
         changed.workers.count = 7;
