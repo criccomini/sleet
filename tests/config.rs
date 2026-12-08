@@ -8,11 +8,10 @@ fn config(s: &str) -> SleetConfig {
 }
 
 fn config_errors(s: &str) -> String {
-    let config: SleetConfig = toml::from_str(s).expect("config parses");
-    config
-        .validate()
-        .expect_err("config is invalid")
-        .to_string()
+    match config::parse_config(s).expect_err("config is invalid") {
+        config::ParseError::Invalid(error) => error.to_string(),
+        error => panic!("expected semantic validation error: {error}"),
+    }
 }
 
 fn database(fleet: &SleetConfig, s: &str) -> DatabaseConfig {
@@ -101,9 +100,30 @@ fn empty_services_disables_a_database() {
 
 #[test]
 fn unknown_fields_are_rejected() {
-    assert!(config::parse_config("[node]\ntimeout = \"30s\"").is_err());
-    assert!(config::parse_config("[database.gc]\nwals = {}").is_err());
-    assert!(config::parse_database(&SleetConfig::default(), "url = \"s3://b/db\"").is_err());
+    let errors = config_errors(
+        "allow_unknown_fields = false\n[node]\ntimeout = '30s'\nallow_unknown_fields = true\n[database.gc]\nwals = {}",
+    );
+    for path in [
+        "node.timeout",
+        "node.allow_unknown_fields",
+        "database.gc.wals",
+    ] {
+        assert!(
+            errors.contains(&format!("unknown field `{path}`")),
+            "{errors}"
+        );
+    }
+    let error = config::parse_database(
+        &SleetConfig::default(),
+        "allow_unknown_fields = true\nurl = 's3://b/db'",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("unknown field `url`"), "{error}");
+    assert!(
+        error.contains("unknown field `allow_unknown_fields`"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -129,6 +149,27 @@ fn rollout_keeps_known_field_validation() {
     ] {
         assert!(config::parse_database(&fleet, &format!("future = 1\n{invalid}")).is_err());
     }
+}
+
+#[test]
+fn unknown_only_overrides_preserve_inherited_settings() {
+    let fleet = config(
+        r#"
+        allow_unknown_fields = true
+        [database.gc.wal]
+        dry_run = true
+        [database.mirror.targets.dr]
+        url = "s3://b/backup"
+        source_prefix = "s3://source"
+        [database.mirror.targets.dr.retention]
+        keep = "7d"
+    "#,
+    );
+    let db = database(
+        &fleet,
+        "[gc.wal]\nfuture = 1\n[mirror.targets.dr]\nfuture = 2\n[mirror.targets.dr.retention]\nfuture = 3",
+    );
+    assert_eq!(fleet.resolve(Some(&db)), fleet.resolve(None));
 }
 
 #[test]

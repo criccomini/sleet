@@ -53,11 +53,13 @@ fn example_db_toml_validates_against_the_database_defs_entry() {
     let validator = jsonschema::validator_for(&root).expect("schema compiles");
     let db: serde_json::Value = toml::from_str(&example("db.toml")).unwrap();
     assert_valid(&validator, &db);
+    assert!(!validator.is_valid(&serde_json::json!({"allow_unknown_fields": true})));
 }
 
 #[test]
 fn config_schema_rejects_typos_even_during_rollout() {
     let schema = validator("config.schema.json");
+    assert_valid(&schema, &serde_json::json!({"allow_unknown_fields": true}));
     let doc = serde_json::json!({
         "allow_unknown_fields": true,
         "database": {"gc": {"wal": {"dry_rnu": true}}}

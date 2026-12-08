@@ -127,8 +127,9 @@ The loader checks constraints the schema cannot express, including:
 
 Nodes reread `sleet.toml` and list `dbs/` every `config_poll`. A node that
 cannot read the new view keeps the last valid one. Registry listings include
-size and ETag, so nodes do not fetch empty registry files and refetch override
-files when their ETag or the unknown-field policy changes.
+size and ETag. Empty files require no GET. Nodes refetch changed
+overrides. Returning to strict parsing also rechecks unchanged overrides
+in which the node previously skipped fields.
 
 ## Heartbeats
 
@@ -329,9 +330,10 @@ New heartbeat body fields are compatible because readers ignore unknown
 fields. Config compatibility is defined per field. New optional fields
 must preserve existing behavior when absent. Fleet and registry readers
 reject unknown fields by default. Setting `allow_unknown_fields` to true
-at the root of `sleet.toml` makes both readers skip unknown fields and
-report their paths. Known fields retain their type and semantic checks. The
-release schema always describes the fields that release recognizes.
+at the root of `sleet.toml` makes both readers skip unknown fields.
+Daemon logs and status queries report the skipped paths. Known fields
+retain their type and semantic checks. The release schema describes
+canonical field names.
 
 New enum values, changes to a field's type or meaning, and removal of a
 field require a migration. A renamed field may retain the old spelling

@@ -232,7 +232,7 @@ pub struct FleetState {
 }
 
 /// The `config_poll` loop's read state: last-good config plus per-file
-/// ETag caches keyed by the policy used to parse each registry file.
+/// ETag caches that record whether a registry file had unknown fields.
 #[derive(Default)]
 pub struct ConfigPoller {
     config_etag: Option<String>,
@@ -245,7 +245,7 @@ pub struct ConfigPoller {
 }
 
 struct CachedFile {
-    allow_unknown_fields: bool,
+    has_unknown_fields: bool,
     etag: Option<String>,
     config: Option<DatabaseConfig>,
 }
@@ -375,8 +375,8 @@ impl ConfigPoller {
     }
 
     /// The effective `DatabaseConfig` for one registry file: empty files
-    /// never need a GET. Matching ETags reuse the cache under the same
-    /// parsing policy. Invalid files keep their last good version or
+    /// never need a GET. Strict mode rechecks cached files that skipped
+    /// unknown fields. Invalid files keep their last good version or
     /// disable the database.
     async fn file_config(
         &mut self,
@@ -391,7 +391,7 @@ impl ConfigPoller {
         if let Some(cached) = self.files.get(name)
             && cached.etag.is_some()
             && cached.etag == meta.e_tag
-            && cached.allow_unknown_fields == self.config.allow_unknown_fields
+            && (!cached.has_unknown_fields || self.config.allow_unknown_fields)
             && let Some(config) = &cached.config
         {
             return config.clone();
@@ -414,7 +414,7 @@ impl ConfigPoller {
                 self.files.insert(
                     name.to_string(),
                     CachedFile {
-                        allow_unknown_fields: self.config.allow_unknown_fields,
+                        has_unknown_fields: !unknown.is_empty(),
                         etag: meta.e_tag.clone(),
                         config: Some(db.clone()),
                     },
@@ -537,12 +537,17 @@ mod tests {
 
     #[tokio::test]
     async fn staged_fields_survive_reload_and_rollback() {
-        let root = root();
+        use crate::testing::{Op, TestStore};
+        let store = TestStore::in_memory();
+        let root = FleetRoot::from_parts(store.clone(), StorePath::from("fleet"), "memory:///f");
         let url = "s3://b/db";
         let db_path = root.database_path(url);
         let mut poller = ConfigPoller::default();
         put(&root, &db_path, "services = []").await;
+        // A second, unchanged override stays cached across both transitions.
+        put(&root, &root.database_path("s3://b/clean"), "services = []").await;
         poller.poll(&root).await;
+        let initial_gets = store.counters().count(Op::Get);
 
         // This reader implements the rollout policy and predates the staged
         // settings. It still applies changes to known fields in both files.
@@ -550,10 +555,11 @@ mod tests {
         let db = "services = ['gc']\n[gc.wal]\ndry_run = true\n[gc.wal.future]\nx = 2";
         put(&root, &root.config_path(), fleet).await;
         put(&root, &db_path, db).await;
-        // The running reader and a freshly rolled-back reader see the same
-        // settings without rewriting either document.
-        for reader in [&mut poller, &mut ConfigPoller::default()] {
-            let state = reader.poll(&root).await;
+        let live = poller.poll(&root).await;
+        // Only the fleet config and the edited override need a GET.
+        assert_eq!(store.counters().count(Op::Get), initial_gets + 2);
+        // A freshly rolled-back reader sees the same settings.
+        for state in [live, ConfigPoller::default().poll(&root).await] {
             assert_eq!(state.config.node.config_poll.0, Duration::from_secs(5));
             let resolved = state.config.resolve(Some(&state.databases[url]));
             assert_eq!(resolved.services, vec![Service::Gc]);
@@ -571,8 +577,12 @@ mod tests {
 
         // Restoring strict mode must recheck the same cached override even
         // if its ETag is unchanged. Existing invalid-file semantics apply.
-        put(&root, &root.config_path(), "").await;
+        let gets = store.counters().count(Op::Get);
+        assert!(poller.poll(&root).await.warnings.is_empty());
+        assert_eq!(store.counters().count(Op::Get), gets + 1);
+        root.store().delete(&root.config_path()).await.unwrap();
         let state = poller.poll(&root).await;
+        assert_eq!(store.counters().count(Op::Get), gets + 3);
         assert!(
             state
                 .warnings

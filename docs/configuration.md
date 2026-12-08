@@ -145,18 +145,18 @@ last good view and reports a warning through logs and status.
 By default, a misspelled key fails validation. To stage optional fields
 during a rolling upgrade, set `allow_unknown_fields = true` at the top of
 `sleet.toml`, before any table header. This applies to both fleet policy
-and registry files. Each reader applies the fields it recognizes and
-reports a warning for each field it skips. The daemon logs these warnings
-when it parses the file. `sleet status` reports them from the version of
-the CLI running the command.
+and registry files. Each reader applies the fields it recognizes. The
+daemon logs the fields it skips when it parses a file. `sleet status` and
+`Fleet::status` report the fields skipped by the reader running the query.
 
 1. Upgrade every reader (nodes, CLI tools and embedded clients) to a
    release that recognizes `allow_unknown_fields` before adding the flag.
    Use `sleet status` to check node versions.
 2. Enable the flag and wait for nodes to poll the policy before staging
    changes in registry files. Validate the proposed TOML against the
-   schema from the release that introduces the fields. This catches
-   typos even with the flag enabled.
+   schema from the release that introduces the fields. The schema checks
+   canonical names. For worker heartbeats it accepts `heartbeat_interval`.
+   The runtime also accepts the older spelling `heartbeat_min_interval`.
 3. Stage only fields whose absence preserves acceptable behavior. During
    the rollout, older nodes run with their existing settings whenever they
    own an assignment. Wait for all readers to support a setting before
