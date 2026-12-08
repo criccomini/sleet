@@ -10,41 +10,66 @@
 //! Hash the UTF-8 fields in order with one NUL byte between fields.
 //! Rank by descending unsigned score, then ascending node id.
 
+use std::cmp::Reverse;
 use std::hash::Hasher;
 
 use siphasher::sip::SipHasher24;
 
 use crate::config::Service;
 
-fn placement_score(chunks: &[&[u8]]) -> u64 {
-    let mut hasher = SipHasher24::new_with_keys(0, 0);
-    for chunk in chunks {
-        hasher.write(chunk);
+fn service_prefix(database: &str, service: Service) -> SipHasher24 {
+    let mut hash = SipHasher24::new_with_keys(0, 0);
+    hash.write(database.as_bytes());
+    hash.write(b"\0");
+    hash.write(service.as_str().as_bytes());
+    hash.write(b"\0");
+    hash
+}
+
+fn target_prefix(database: &str, target: &str) -> SipHasher24 {
+    let mut hash = service_prefix(database, Service::Mirror);
+    hash.write(target.as_bytes());
+    hash.write(b"\0");
+    hash
+}
+
+// The smallest tuple has the highest score, then the smallest node ID.
+// hash() finishes a copy of the common prefix with each candidate's bytes.
+fn scored_candidates<'a>(
+    prefix: SipHasher24,
+    candidates: &[&'a str],
+) -> impl Iterator<Item = (Reverse<u64>, &'a str)> {
+    candidates
+        .iter()
+        .map(move |&node| (Reverse(prefix.hash(node.as_bytes())), node))
+}
+
+fn top_candidates<'a>(prefix: SipHasher24, count: usize, candidates: &[&'a str]) -> Vec<&'a str> {
+    let scores = scored_candidates(prefix, candidates);
+    match count {
+        0 => Vec::new(),
+        1 => scores.min().map(|(_, node)| node).into_iter().collect(),
+        _ => {
+            let mut ranked: Vec<_> = scores.collect();
+            if count < ranked.len() {
+                ranked.select_nth_unstable(count);
+                ranked.truncate(count);
+            }
+            ranked.sort_unstable();
+            ranked.into_iter().map(|(_, node)| node).collect()
+        }
     }
-    hasher.finish()
 }
 
 /// The frozen score of one candidate node for one `(database, service)`.
 pub fn score(database: &str, service: Service, node_id: &str) -> u64 {
-    placement_score(&[
-        database.as_bytes(),
-        b"\0",
-        service.as_str().as_bytes(),
-        b"\0",
-        node_id.as_bytes(),
-    ])
+    service_prefix(database, service).hash(node_id.as_bytes())
 }
 
 /// Candidate node ids ranked best-first for a `(database, service)`.
 /// Callers pass the live nodes offering the service.
 pub fn rank<'a>(database: &str, service: Service, candidates: &[&'a str]) -> Vec<&'a str> {
-    let mut ranked: Vec<(u64, &str)> = candidates
-        .iter()
-        .map(|&n| (score(database, service, n), n))
-        .collect();
-    // Descending by score; ties broken by node id so every node agrees.
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    ranked.into_iter().map(|(_, n)| n).collect()
+    owners(database, service, candidates.len(), candidates)
 }
 
 /// The owners of a `(database, service)`: the top `count` of the
@@ -56,40 +81,31 @@ pub fn owners<'a>(
     count: usize,
     candidates: &[&'a str],
 ) -> Vec<&'a str> {
-    let mut ranked = rank(database, service, candidates);
-    ranked.truncate(count);
-    ranked
+    top_candidates(service_prefix(database, service), count, candidates)
 }
 
 /// The frozen score of one candidate node for one `(database, mirror,
 /// target)` triple. The target name goes between "mirror" and the node id.
 pub fn score_target(database: &str, target: &str, node_id: &str) -> u64 {
-    placement_score(&[
-        database.as_bytes(),
-        b"\0",
-        Service::Mirror.as_str().as_bytes(),
-        b"\0",
-        target.as_bytes(),
-        b"\0",
-        node_id.as_bytes(),
-    ])
+    target_prefix(database, target).hash(node_id.as_bytes())
 }
 
 /// Candidate node ids ranked best-first for a `(database, mirror,
 /// target)` triple. Callers pass the live nodes offering `mirror`.
 pub fn rank_target<'a>(database: &str, target: &str, candidates: &[&'a str]) -> Vec<&'a str> {
-    let mut ranked: Vec<(u64, &str)> = candidates
-        .iter()
-        .map(|&n| (score_target(database, target, n), n))
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    ranked.into_iter().map(|(_, n)| n).collect()
+    top_candidates(
+        target_prefix(database, target),
+        candidates.len(),
+        candidates,
+    )
 }
 
 /// The owner of a `(database, mirror, target)` triple: the top of the
 /// ranking, or `None` when no live node offers `mirror`.
 pub fn owner_target<'a>(database: &str, target: &str, candidates: &[&'a str]) -> Option<&'a str> {
-    rank_target(database, target, candidates).first().copied()
+    scored_candidates(target_prefix(database, target), candidates)
+        .min()
+        .map(|(_, node)| node)
 }
 
 #[cfg(test)]

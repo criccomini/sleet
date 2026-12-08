@@ -7,6 +7,9 @@ All notable changes to Sleet are documented in this file.
 - In 0.3.0, placement uses SipHash-2-4 to distribute assignments across
   sequential node IDs. Upgrading from 0.1 or 0.2 reshuffles ownership.
   For rollout behavior, see the [upgrade guide](docs/operations.md#upgrade-from-01-or-02-to-03).
+
+## 0.2.0 - 2026-07-30
+
 - Add a checksum-verified installer for prebuilt Linux and macOS CLI releases.
 - Upgrade SlateDB to 0.15.0. Compaction workers now use
   `heartbeat_interval`; `heartbeat_min_interval` remains a config alias, and

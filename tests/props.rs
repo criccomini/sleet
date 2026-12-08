@@ -1,10 +1,12 @@
 //! Property-based tests: registry naming, placement invariants, and
 //! config resolution as field-wise last-writer-wins.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use proptest::prelude::*;
+use siphasher::sip::SipHasher24;
 use sleet::config::{
     DatabaseConfig, GcDirectoryOverrides, GcOverrides, HumanDuration, Service, SleetConfig,
     WorkersOverrides,
@@ -28,12 +30,41 @@ fn url_strategy() -> impl Strategy<Value = String> {
         })
 }
 
-fn node_ids() -> impl Strategy<Value = Vec<String>> {
-    prop::collection::btree_set("[a-z0-9-]{1,12}", 1..8).prop_map(|set| set.into_iter().collect())
+fn node_ids(minimum: usize) -> impl Strategy<Value = Vec<String>> {
+    prop::collection::btree_set("[a-z0-9-]{1,12}", minimum..9)
+        .prop_map(|set| set.into_iter().collect())
 }
 
 fn service() -> impl Strategy<Value = Service> {
     prop::sample::select(Service::ALL.to_vec())
+}
+
+#[test]
+fn placement_scores_match_the_contiguous_wire_key() {
+    let hash = SipHasher24::new_with_keys(0, 0);
+    // Vary field boundaries across every offset in SipHash's eight-byte
+    // block and across the 256-byte wrap of its final length byte.
+    for path_len in (1..=16).chain(232..=256) {
+        let db = format!("s3://bucket/{}", "d".repeat(path_len));
+        for node_len in 1..=16 {
+            let node = "n".repeat(node_len);
+            for service in Service::ALL {
+                let key = [db.as_str(), service.as_str(), &node].join("\0");
+                assert_eq!(
+                    placement::score(&db, service, &node),
+                    hash.hash(key.as_bytes())
+                );
+            }
+            for target_len in 1..=8 {
+                let target = "t".repeat(target_len);
+                let key = [db.as_str(), "mirror", &target, &node].join("\0");
+                assert_eq!(
+                    placement::score_target(&db, &target, &node),
+                    hash.hash(key.as_bytes())
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -91,42 +122,57 @@ proptest! {
         }
     }
 
-    /// The ranking is a permutation of the candidates; owners are its
-    /// prefix; every node computes the same answer.
+    /// The score and tie break determine the full ranking and its top k
+    /// regardless of the order in which the live candidates were listed.
     #[test]
     fn ranking_is_a_deterministic_permutation(
         db in url_strategy(),
         service in service(),
-        nodes in node_ids(),
-        count in 1usize..6,
+        target in "[a-z0-9-]{1,16}",
+        nodes in node_ids(0),
     ) {
         let refs: Vec<&str> = nodes.iter().map(String::as_str).collect();
-        let ranked = placement::rank(&db, service, &refs);
-        prop_assert_eq!(
-            ranked.iter().copied().collect::<BTreeSet<_>>(),
-            refs.iter().copied().collect::<BTreeSet<_>>()
-        );
-        let owners = placement::owners(&db, service, count, &refs);
-        prop_assert_eq!(&owners[..], &ranked[..count.min(ranked.len())]);
-        // Determinism: same inputs, same answer, any evaluation order.
-        prop_assert_eq!(placement::rank(&db, service, &refs), ranked);
+        let mut pairs = refs.clone();
+        pairs.sort_by_cached_key(|&n| (Reverse(placement::score(&db, service, n)), n));
+        let mut targets = refs.clone();
+        targets.sort_by_cached_key(|&n| (Reverse(placement::score_target(&db, &target, n)), n));
+
+        let reversed = refs.iter().copied().rev().collect();
+        for candidates in [&refs, &reversed] {
+            prop_assert_eq!(placement::rank(&db, service, candidates), &pairs[..]);
+            prop_assert_eq!(placement::rank_target(&db, &target, candidates), &targets[..]);
+            prop_assert_eq!(
+                placement::owner_target(&db, &target, candidates),
+                targets.first().copied()
+            );
+            for count in 0..=candidates.len() + 1 {
+                prop_assert_eq!(
+                    placement::owners(&db, service, count, candidates),
+                    &pairs[..count.min(pairs.len())]
+                );
+            }
+        }
     }
 
-    /// Removing a node moves only that node's pairs: the relative order
-    /// of the remaining nodes is unchanged.
+    /// Removing a node preserves the ranking of survivors for both
+    /// service and mirror target keys.
     #[test]
     fn removal_is_minimally_disruptive(
         db in url_strategy(),
         service in service(),
-        nodes in node_ids(),
+        target in "[a-z0-9-]{1,16}",
+        nodes in node_ids(1),
         pick in any::<prop::sample::Index>(),
     ) {
         let refs: Vec<&str> = nodes.iter().map(String::as_str).collect();
-        let full = placement::rank(&db, service, &refs);
         let removed = refs[pick.index(refs.len())];
         let remaining: Vec<&str> = refs.iter().copied().filter(|&n| n != removed).collect();
-        let expected: Vec<&str> = full.into_iter().filter(|&n| n != removed).collect();
-        prop_assert_eq!(placement::rank(&db, service, &remaining), expected);
+        let mut pairs = placement::rank(&db, service, &refs);
+        pairs.retain(|&n| n != removed);
+        prop_assert_eq!(placement::rank(&db, service, &remaining), pairs);
+        let mut targets = placement::rank_target(&db, &target, &refs);
+        targets.retain(|&n| n != removed);
+        prop_assert_eq!(placement::rank_target(&db, &target, &remaining), targets);
     }
 
     /// Config resolution is field-wise last-writer-wins across the

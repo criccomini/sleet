@@ -201,8 +201,9 @@ fn corpus_of_every_release_still_parses() {
             assert_eq!(name, format!("{dirname}/{file}"));
         }
 
-        // The v0.1.0 corpus records scores from the retired FNV-1a hash.
-        if dir.ends_with("v0.1.0") {
+        // All 0.1.x and 0.2.x releases used FNV-1a for placement.
+        let release = dir.file_name().unwrap().to_str().unwrap();
+        if release.starts_with("v0.1.") || release.starts_with("v0.2.") {
             continue;
         }
         let scores = read("placement-scores.tsv");
