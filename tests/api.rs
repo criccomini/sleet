@@ -49,6 +49,40 @@ async fn registration_status_and_mirror_errors_use_the_facade() {
     assert!(matches!(error, Error::DuplicateService { .. }));
 }
 
+#[tokio::test]
+async fn status_reports_skipped_config_fields_and_applies_known_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = Fleet::open(&format!("file://{}", dir.path().display())).unwrap();
+    let registered = fleet.register("s3://b/db").await.unwrap();
+    std::fs::write(
+        dir.path().join("sleet.toml"),
+        "allow_unknown_fields = true\n[node]\nfuture = 1",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(registered.file),
+        "services = ['gc']\n[compaction-workers]\nheartbeat_min_interval = '17s'\nfuture = 2",
+    )
+    .unwrap();
+
+    let status = fleet.status(StatusOptions::default()).await.unwrap();
+    let services = &status.databases[0].services;
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0].service, sleet::Service::Gc);
+    let skipped: Vec<_> = status
+        .warnings
+        .iter()
+        .filter(|w| w.contains("unknown field"))
+        .collect();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(skipped.iter().any(|w| w.contains("`node.future`")));
+    assert!(
+        skipped
+            .iter()
+            .any(|w| w.contains("`compaction-workers.future`"))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn node_runs_until_cancellation_and_deletes_its_heartbeat() {
     let dir = tempfile::tempdir().unwrap();

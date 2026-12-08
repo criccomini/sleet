@@ -7,6 +7,10 @@
 //! validates against the root schema; a `dbs/<db>.toml` file is exactly a
 //! `[database]` table and validates against `#/$defs/DatabaseConfig`.
 //!
+//! Use `parse_config` and `parse_database` to enforce the fleet's
+//! unknown-field policy and validate resolved settings. Serde decodes the
+//! fields known to this version. The schema always checks field names.
+//!
 //! Settings resolve per-field in precedence order: built-in defaults
 //! (SlateDB's where a field maps to a SlateDB option) -> `[database]` ->
 //! `dbs/<db>.toml`. Unset fields fall through to the previous layer.
@@ -59,9 +63,13 @@ impl JsonSchema for HumanDuration {
 
 /// The fleet config: `sleet.toml` at the fleet root.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(title = "sleet fleet config")]
+#[schemars(deny_unknown_fields, title = "sleet fleet config")]
 pub struct SleetConfig {
+    /// Accept unrecognized fields in fleet and database files during a
+    /// mixed-version rollout. Known settings are always validated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unknown_fields: bool,
+
     /// Settings every node follows.
     #[serde(default)]
     pub node: NodeConfig,
@@ -75,7 +83,7 @@ pub struct SleetConfig {
 /// Settings every node follows. These are fleet-wide agreements: nodes
 /// must judge liveness with the same timeout for placement to converge.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct NodeConfig {
     /// How often each node writes its heartbeat object.
     #[serde(default = "default_heartbeat_interval")]
@@ -179,8 +187,7 @@ impl Service {
 /// fields are optional; unset fields fall through to the next precedence
 /// layer.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(title = "sleet database config")]
+#[schemars(deny_unknown_fields, title = "sleet database config")]
 pub struct DatabaseConfig {
     /// Which services run for the database. Default: all of them. An
     /// explicit empty list registers the database but runs nothing.
@@ -209,7 +216,7 @@ pub struct DatabaseConfig {
 
 /// Garbage collection settings, per SlateDB resource directory.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct GcOverrides {
     /// The manifest directory.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,7 +246,7 @@ pub struct GcOverrides {
 
 /// GC settings for one resource directory.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct GcDirectoryOverrides {
     /// Set false to disable GC for this directory.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,7 +267,7 @@ pub struct GcDirectoryOverrides {
 
 /// Settings for the clone-detach GC pass (no file-age threshold).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct GcDetachOverrides {
     /// Set false to disable the detach pass.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,7 +281,7 @@ pub struct GcDetachOverrides {
 /// Compaction coordinator settings (SlateDB `CompactorOptions`; sleet
 /// always runs the coordinator without an embedded worker).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct CoordinatorOverrides {
     /// How often the coordinator polls the manifest to schedule compactions.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -304,7 +311,7 @@ pub struct CoordinatorOverrides {
 /// Size-tiered compaction scheduler settings (SlateDB
 /// `SizeTieredCompactionSchedulerOptions`).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct SchedulerOverrides {
     /// Minimum sources included together in one compaction.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,7 +330,7 @@ pub struct SchedulerOverrides {
 /// Compaction worker settings (SlateDB `CompactionWorkerOptions` plus
 /// `count`).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct WorkersOverrides {
     /// Worker nodes for this database: the top `count` nodes of the
     /// database's rendezvous ranking poll its compaction queue.
@@ -391,7 +398,7 @@ pub enum CompressionCodec {
 /// Mirror settings: the `[database.mirror]` table (fleet-wide) or the
 /// `[mirror]` table of a `dbs/<db>.toml`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct MirrorOverrides {
     /// Named mirror targets. Layers merge per target name, then per
     /// field: a `dbs/<db>.toml` entry overrides the fleet-wide target
@@ -405,7 +412,7 @@ pub struct MirrorOverrides {
 /// One named mirror target. All fields are optional; unset fields fall
 /// through to the previous layer, then to built-in defaults.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct MirrorTargetOverrides {
     /// The destination root. On its own an exact destination for one
     /// database; with `source_prefix`, the base the stripped database
@@ -461,7 +468,7 @@ pub struct MirrorTargetOverrides {
 
 /// Restore-point retention for one mirror target.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct RetentionOverrides {
     /// Keep every restore point younger than this, plus the manifests
     /// their live checkpoints pin.
@@ -983,19 +990,67 @@ pub enum ParseError {
     Invalid(#[from] ConfigError),
 }
 
+/// Parse a document and collect the TOML paths that this reader skipped.
+/// Serde's Option wrappers are transparent in the TOML document.
+fn read_fields<T: serde::de::DeserializeOwned>(toml: &str) -> Result<(T, Vec<String>), ParseError> {
+    use serde_ignored::Path;
+
+    let mut unknown = Vec::new();
+    let document = serde_ignored::deserialize(toml::Deserializer::parse(toml)?, |path| {
+        let mut parts = Vec::new();
+        let mut current = &path;
+        loop {
+            current = match current {
+                Path::Root => break,
+                Path::Map { parent, key } => {
+                    parts.push(key.clone());
+                    parent
+                }
+                Path::Seq { parent, index } => {
+                    parts.push(index.to_string());
+                    parent
+                }
+                Path::Some { parent }
+                | Path::NewtypeStruct { parent }
+                | Path::NewtypeVariant { parent } => parent,
+            };
+        }
+        parts.reverse();
+        unknown.push(format!("unknown field `{}`", parts.join(".")));
+    })?;
+    Ok((document, unknown))
+}
+
 /// Parse and validate a `sleet.toml`.
 pub fn parse_config(toml: &str) -> Result<SleetConfig, ParseError> {
-    let config: SleetConfig = toml::from_str(toml)?;
+    Ok(read_config(toml)?.0)
+}
+
+pub(crate) fn read_config(toml: &str) -> Result<(SleetConfig, Vec<String>), ParseError> {
+    let (config, unknown) = read_fields::<SleetConfig>(toml)?;
+    if !config.allow_unknown_fields && !unknown.is_empty() {
+        return Err(ConfigError(unknown).into());
+    }
     config.validate()?;
-    Ok(config)
+    Ok((config, unknown))
 }
 
 /// Parse a `dbs/<db>.toml` registry file and validate it layered on the
 /// fleet config. An empty file is valid and means "fleet-wide config".
 pub fn parse_database(fleet: &SleetConfig, toml: &str) -> Result<DatabaseConfig, ParseError> {
-    let db: DatabaseConfig = toml::from_str(toml)?;
+    Ok(read_database(fleet, toml)?.0)
+}
+
+pub(crate) fn read_database(
+    fleet: &SleetConfig,
+    toml: &str,
+) -> Result<(DatabaseConfig, Vec<String>), ParseError> {
+    let (db, unknown) = read_fields::<DatabaseConfig>(toml)?;
+    if !fleet.allow_unknown_fields && !unknown.is_empty() {
+        return Err(ConfigError(unknown).into());
+    }
     fleet.validate_database(&db)?;
-    Ok(db)
+    Ok((db, unknown))
 }
 
 /// The fleet config JSON Schema, pretty-printed.
