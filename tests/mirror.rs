@@ -1610,7 +1610,23 @@ async fn excluded_sources_are_refused() {
         .await
         .unwrap();
     db.put(b"k", b"v").await.unwrap();
-    db.close().await.unwrap();
+    db.flush().await.unwrap();
+    db.flush_with_options(slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    })
+    .await
+    .unwrap();
+    // Even with no WAL left to replay, the tail lives in the other store.
+    let head = split.admin.read_manifest(None).await.unwrap().unwrap();
+    assert_eq!(head.replay_after_wal_id() + 1, head.next_wal_sst_id());
+    assert!(head.wal_object_store_uri().is_none());
+    // An old fence at the primary root does not identify the current WAL.
+    assert!(head.next_wal_sst_id() > 2);
+    split
+        .store
+        .put(&layout::object_path(&split, &layout::wal_rel(1)), "".into())
+        .await
+        .unwrap();
     let err = mirror::sync_pass(&split, &dest, "dr", &target_settings(), None)
         .await
         .unwrap_err();
@@ -1618,6 +1634,8 @@ async fn excluded_sources_are_refused() {
         matches!(err, mirror::MirrorError::ExcludedSource { ref reason, .. } if reason.contains("WAL")),
         "{err:?}"
     );
+    assert!(dest.admin.read_manifest(None).await.unwrap().is_none());
+    db.close().await.unwrap();
 }
 
 /// §4: the pin refreshes at half-life while the pass runs. With

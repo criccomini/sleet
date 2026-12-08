@@ -6,6 +6,8 @@ All notable changes to Sleet are documented in this file.
 
 - Allow fleets to stage optional config fields across mixed versions with
   `allow_unknown_fields` in `sleet.toml`. Strict checking remains the default.
+- Upgrade SlateDB from 0.15.0 to 0.18.1. Building Sleet now requires Rust
+  1.91 or later. Sleet keeps its 60s default GC interval.
 - Add a checksum-verified installer for prebuilt Linux and macOS CLI releases.
 - Upgrade SlateDB to 0.15.0. Compaction workers now use
   `heartbeat_interval`; `heartbeat_min_interval` remains a config alias, and

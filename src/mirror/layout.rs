@@ -201,28 +201,13 @@ impl ManifestObjects {
 
 /// The data objects a manifest references, from its public accessors.
 pub fn manifest_objects(m: &VersionedManifest) -> ManifestObjects {
-    use slatedb::manifest::{SsTableId, SsTableView};
-    let mut objects = ManifestObjects::default();
-    let mut add = |view: &SsTableView| match &view.sst.id {
-        SsTableId::Compacted(ulid) => {
-            objects.compacted.insert(ulid.to_string());
-        }
-        SsTableId::Wal(id) => {
-            objects.wal.insert(*id);
-        }
-    };
-    for (l0, runs) in std::iter::once((m.l0(), m.compacted()))
-        .chain(m.segments().iter().map(|s| (s.l0(), s.compacted())))
-    {
-        l0.iter().for_each(&mut add);
-        runs.iter()
-            .flat_map(|run| run.sst_views.iter())
-            .for_each(&mut add);
+    ManifestObjects {
+        compacted: m
+            .all_sst_views()
+            .map(|view| view.sst.id.value().to_string())
+            .collect(),
+        wal: ((m.replay_after_wal_id() + 1)..m.next_wal_sst_id()).collect(),
     }
-    for wal_id in (m.replay_after_wal_id() + 1)..m.next_wal_sst_id() {
-        objects.wal.insert(wal_id);
-    }
-    objects
 }
 
 /// Whether a checkpoint is live (unexpired) at `now`.
@@ -230,8 +215,7 @@ pub fn checkpoint_live(cp: &Checkpoint, now: DateTime<Utc>) -> bool {
     cp.expire_time.is_none_or(|t| t > now)
 }
 
-/// Refuse excluded sources (RFC 0002 §2): clones and databases
-/// with a separate WAL object store.
+/// Refuse a clone or separate WAL store identified in the manifest.
 pub fn check_source(url: &str, m: &VersionedManifest) -> Result<(), MirrorError> {
     if !m.external_dbs().is_empty() {
         return Err(MirrorError::ExcludedSource {
@@ -246,6 +230,36 @@ pub fn check_source(url: &str, m: &VersionedManifest) -> Result<(), MirrorError>
         });
     }
     Ok(())
+}
+
+/// V2 manifests omit the WAL store URI. A writer creates a WAL fence on
+/// open, and GC retains the replay boundary and every later WAL. Look for
+/// a current WAL at the source root, including one written after this
+/// manifest was read.
+pub(crate) async fn check_source_wal(
+    db: &DatabaseHandle,
+    m: &VersionedManifest,
+) -> Result<(), MirrorError> {
+    let floor = m.next_wal_sst_id().saturating_sub(1).max(1);
+    let path = object_path(db, &wal_rel(floor));
+    match db.store.head(&path).await {
+        Ok(_) => return Ok(()),
+        Err(object_store::Error::NotFound { .. }) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let prefix = object_path(db, WAL_DIR);
+    let mut entries = db.store.list_with_offset(Some(&prefix), &path);
+    while let Some(meta) = entries.try_next().await? {
+        if let Some(id) = meta.location.filename().and_then(parse_wal_name)
+            && meta.location == object_path(db, &wal_rel(id))
+        {
+            return Ok(());
+        }
+    }
+    Err(MirrorError::ExcludedSource {
+        url: db.url.clone(),
+        reason: format!("no WAL object with id {floor} or later at the database root"),
+    })
 }
 
 /// A per-pass cache of decoded manifests; ids are immutable so entries

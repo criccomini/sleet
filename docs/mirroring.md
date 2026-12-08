@@ -39,8 +39,12 @@ and a target URL of `s3://dr-bucket/mirrors` will mirror to
 
 Without `source_prefix`, `url` is the exact destination for one database.
 
-Mirror sources must be ordinary SlateDB roots. Sleet refuses sources that are
-clones (`external_dbs` is set) or that use a separate WAL object store.
+Mirror sources must keep their WAL at the database root. Sleet rejects
+clones and any separate WAL store identified in the manifest. SlateDB V2
+manifests omit the WAL store location, so Sleet also checks for a current
+WAL file or writer fence under `wal/`. If a writer switches WAL stores,
+files left at the root can still pass this check. A restored database with
+an empty `wal/` becomes eligible when a writer opens it and creates a fence.
 
 Per-database files can opt out or add targets:
 
@@ -139,7 +143,7 @@ While a target is being mirrored:
 ## Read replicas
 
 A mirror target is kept as a valid SlateDB database at committed manifests.
-SlateDB 0.15 `DbReaderMode::FollowLatest` can tail it without writing
+SlateDB readers using `DbReaderMode::FollowLatest` can tail it without writing
 checkpoints at the target. After each manifest commit, Sleet advances the
 target's `gc/manifest.boundary` to make readers with an older cached manifest
 discover the new head across sequence gaps. See
