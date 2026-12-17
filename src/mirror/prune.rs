@@ -104,31 +104,26 @@ pub async fn prune_at(
     let mut kept: BTreeSet<u64> = BTreeSet::new();
     let mut decoded = ManifestCache::default();
     for &id in &restore_points {
+        kept.insert(id);
         let Some(manifest) = decoded.read(dest, id).await? else {
             // A restore point is kept whether or not it decodes: deleting
             // an unreadable latest manifest would destroy the watermark.
-            kept.insert(id);
             continue;
         };
-        // A non-latest manifest missing any of its own data objects is
-        // stale litter (for example, a delayed pinless commit landing
-        // after an earlier prune deleted its objects): do not retain it
-        // as a restore point for the keep window.
-        if id != latest
-            && !objects_present(
-                &layout::manifest_objects(manifest),
-                &dest_compacted,
-                &dest_wals,
-            )
-        {
+        // Keep a damaged restore point inside `keep` and warn rather than
+        // dropping it and cascading deletion to its remaining unshared
+        // objects. Restore refuses incomplete closures.
+        if !objects_present(
+            &layout::manifest_objects(manifest),
+            &dest_compacted,
+            &dest_wals,
+        ) {
             warn!(
                 target = target_name,
                 manifest = id,
-                "dropping incomplete non-latest manifest from restore points"
+                "kept restore point is missing one or more data objects"
             );
-            continue;
         }
-        kept.insert(id);
         let pins: Vec<u64> = manifest
             .checkpoints()
             .iter()

@@ -3,12 +3,13 @@
 //! destination and committing it. The destination is then an ordinary
 //! database at that point.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use object_store::{ObjectStoreExt, PutMode, PutOptions};
 use slatedb::seq_tracker::FindOption;
+use tracing::debug;
 
 use super::MirrorError;
 use super::copier::Copier;
@@ -117,45 +118,78 @@ struct ResolvedPoint {
     objects: ManifestObjects,
 }
 
+enum ClosureProblem {
+    /// A live checkpoint pins a manifest absent from the backup.
+    DanglingCheckpoint(String),
+    /// A data object referenced by the manifest or its live support is
+    /// missing from the backup.
+    MissingDataObject(String),
+}
+
+impl ClosureProblem {
+    fn into_reason(self) -> String {
+        match self {
+            Self::DanglingCheckpoint(reason) | Self::MissingDataObject(reason) => reason,
+        }
+    }
+}
+
 /// Build and verify the one-level closure of `manifest` wholly against
-/// `backup`. Returns `Ok(Err(reason))` if a live checkpoint's pinned
-/// manifest or any closure data object is missing (for example, a
-/// closure-support manifest or stale incomplete manifest).
+/// `backup`. Own data objects are checked before checkpoints so missing
+/// data on a closure-support manifest is reported as damage rather than
+/// masked as a dangling checkpoint.
 async fn complete_closure(
     backup: &DatabaseHandle,
     manifest: &slatedb::VersionedManifest,
     now: DateTime<Utc>,
     cache: &mut ManifestCache,
-) -> Result<Result<(BTreeMap<u64, ManifestObjects>, ManifestObjects), String>, MirrorError> {
+) -> Result<Result<(BTreeMap<u64, ManifestObjects>, ManifestObjects), ClosureProblem>, MirrorError>
+{
     let id = manifest.id();
+    let own_objects = layout::manifest_objects(manifest);
+    let own_misses =
+        layout::head_misses(backup, own_objects.rel_names(), |rel| rel.clone()).await?;
+    if let Some(missing) = own_misses.first() {
+        return Ok(Err(ClosureProblem::MissingDataObject(format!(
+            "manifest {id} is incomplete: data object {missing} is missing from the backup"
+        ))));
+    }
+
     let mut members: BTreeMap<u64, ManifestObjects> = BTreeMap::new();
-    members.insert(id, layout::manifest_objects(manifest));
+    let mut objects = own_objects.clone();
+    let mut extra_objects = ManifestObjects::default();
+    members.insert(id, own_objects);
+
     for cp in manifest.checkpoints() {
         if !layout::checkpoint_live(cp, now) || cp.manifest_id == id {
             continue;
         }
+        if members.contains_key(&cp.manifest_id) {
+            continue;
+        }
         match cache.read(backup, cp.manifest_id).await? {
             Some(pinned) => {
-                members.insert(cp.manifest_id, layout::manifest_objects(pinned));
+                let pinned_objects = layout::manifest_objects(pinned);
+                extra_objects.extend(&pinned_objects);
+                objects.extend(&pinned_objects);
+                members.insert(cp.manifest_id, pinned_objects);
             }
             None => {
-                return Ok(Err(format!(
-                    "manifest {id} is closure support, not a restore point: its live \
-                     checkpoint pins manifest {}, which the backup no longer has",
+                return Ok(Err(ClosureProblem::DanglingCheckpoint(format!(
+                    "manifest {id} is not a complete restore point: its live \
+                     checkpoint pins manifest {}, which is missing from the backup",
                     cp.manifest_id
-                )));
+                ))));
             }
         }
     }
-    let mut objects = ManifestObjects::default();
-    for member in members.values() {
-        objects.extend(member);
-    }
-    let misses = layout::head_misses(backup, objects.rel_names(), |rel| rel.clone()).await?;
-    if let Some(missing) = misses.first() {
-        return Ok(Err(format!(
-            "manifest {id} is incomplete: data object {missing} is missing from the backup"
-        )));
+
+    let to_check = extra_objects.difference(&members[&id]);
+    let extra_misses = layout::head_misses(backup, to_check.rel_names(), |rel| rel.clone()).await?;
+    if let Some(missing) = extra_misses.first() {
+        return Ok(Err(ClosureProblem::MissingDataObject(format!(
+            "manifest {id} is incomplete: closure data object {missing} is missing from the backup"
+        ))));
     }
     Ok(Ok((members, objects)))
 }
@@ -164,7 +198,13 @@ async fn complete_closure(
 /// Restore points map to wall-clock time by the manifest's sequence
 /// tracker: each candidate manifest's recorded state maps to the newest
 /// tracked time at or below it, and the newest complete restore point
-/// within `--at` wins (skipping closure-support or incomplete manifests).
+/// within `--at` wins.
+///
+/// For timestamp lookups, a non-latest manifest referenced as checkpoint
+/// support by a newer manifest is skipped when its own data objects are
+/// intact and only its own historical live checkpoints dangle. Missing
+/// data objects and incomplete closures on non-support manifests
+/// (including `latest`) fail rather than silently restoring older data.
 /// The tracker samples one entry per interval (60s stock), so resolution
 /// is bounded by that granularity.
 async fn resolve_point(
@@ -189,9 +229,9 @@ async fn resolve_point(
                     members,
                     objects,
                 }),
-                Err(reason) => Err(MirrorError::NoRestorePoint {
+                Err(problem) => Err(MirrorError::NoRestorePoint {
                     at: format!("{point:?}"),
-                    reason,
+                    reason: problem.into_reason(),
                 }),
             }
         }
@@ -214,9 +254,9 @@ async fn resolve_point(
                     members,
                     objects,
                 }),
-                Err(reason) => Err(MirrorError::NoRestorePoint {
+                Err(problem) => Err(MirrorError::NoRestorePoint {
                     at: format!("{point:?}"),
-                    reason,
+                    reason: problem.into_reason(),
                 }),
             }
         }
@@ -229,11 +269,18 @@ async fn resolve_point(
                 })?
                 .sequence_tracker()
                 .clone();
-            let mut last_incomplete: Option<String> = None;
+            let mut referenced_as_support: BTreeSet<u64> = BTreeSet::new();
+            let mut last_support_skip: Option<String> = None;
             for (id, _) in manifests.iter().rev() {
                 let Some(m) = cache.read(backup, *id).await?.cloned() else {
                     continue;
                 };
+                let is_support = referenced_as_support.contains(id);
+                for cp in m.checkpoints() {
+                    if cp.manifest_id != *id {
+                        referenced_as_support.insert(cp.manifest_id);
+                    }
+                }
                 // A manifest whose state precedes every tracked entry
                 // maps nowhere; skip it rather than guess.
                 let Some(m_ts) = tracker.find_ts(m.last_l0_seq(), FindOption::RoundDown) else {
@@ -250,14 +297,24 @@ async fn resolve_point(
                             objects,
                         });
                     }
-                    Err(reason) => {
-                        last_incomplete = Some(reason);
+                    Err(ClosureProblem::DanglingCheckpoint(reason)) if is_support => {
+                        debug!(
+                            manifest = *id,
+                            "skipping closure-support manifest: {reason}"
+                        );
+                        last_support_skip = Some(reason);
+                    }
+                    Err(problem) => {
+                        return Err(MirrorError::NoRestorePoint {
+                            at: ts.to_rfc3339(),
+                            reason: problem.into_reason(),
+                        });
                     }
                 }
             }
             Err(MirrorError::NoRestorePoint {
                 at: ts.to_rfc3339(),
-                reason: last_incomplete.unwrap_or_else(|| {
+                reason: last_support_skip.unwrap_or_else(|| {
                     "the timestamp predates the backup's tracked history".into()
                 }),
             })

@@ -59,6 +59,7 @@ criterion = "0.8.2"
 fizzbee-mbt = "0.1.1"
 jsonschema = "0.46.8"
 proptest = "1.11.0"
+slatedb-common = "0.18.1"
 tempfile = "3.27.0"
 trycmd = "1.2.0"
 

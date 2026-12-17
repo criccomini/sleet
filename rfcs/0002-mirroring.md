@@ -158,16 +158,22 @@ Every mode runs the same pass:
    at half-life while the pass runs; a pass whose pin lapses restarts
    instead of committing. A checkpoint pins the manifest its own creation
    commits, so the pass adopts that manifest as `L` and rediffs. Nothing is
-   copied yet, so the slip costs a few manifest reads. Then the copier works
-   the candidate list (step 3). No manifest commits until the whole closure
-   is present.
+   copied yet, so the slip costs a few manifest reads. Once created, the pin
+   is deleted on any post-pin failure or restart (rediff, planning, copy, or
+   commit) as well as on completion (step 6). Then the copier works the
+   candidate list (step 3). No manifest commits until the whole closure is
+   present.
 5. **Commit.** PUT the closure's manifests in ascending id order, `L` last,
-   each with create-if-absent. After `L` is durable, monotonically advance
-   the target's inclusive manifest boundary to `L - 1` with SlateDB's
-   conditional-update protocol. For `file://` targets, whose object-store
-   adapter has no conditional update, a persistent sidecar lock serializes
-   atomic boundary-file replacement across processes. The ordering keeps a
-   manifest strictly above the boundary at every instant.
+   each with create-if-absent. On the pinless path (step 3), check the target
+   manifest boundary against `L` before each manifest PUT and restart if the
+   boundary has already reached or passed `L`; this narrows the window for a
+   delayed pinless pass to land a stale manifest after a rival has moved on.
+   After `L` is durable, monotonically advance the target's inclusive
+   manifest boundary to `L - 1` with SlateDB's conditional-update protocol.
+   For `file://` targets, whose object-store adapter has no conditional
+   update, a persistent sidecar lock serializes atomic boundary-file
+   replacement across processes. The ordering keeps a manifest strictly above
+   the boundary at every instant.
 6. **Unpin.** Delete the pin. The deletion writes one more source manifest;
    the next pass commits it through step 3's pinless path, converging `W` to
    the source's head. A pin stands only while data objects copy, so a
@@ -255,13 +261,17 @@ restore points (the latest manifest and every manifest younger than `keep`)
 and closure support (for each restore point, the manifests its live
 checkpoints pin). Support is one level, matching the closure (§3): support
 manifests are kept for their objects, and their own checkpoint entries may
-dangle. Everything else is deleted: the manifests, then data objects
-unreferenced by any kept manifest and older than `min_age`.
+dangle. If a kept restore point is missing any of its own data objects, prune
+still retains the manifest and its remaining referenced objects and logs a
+warning rather than cascading deletion into a damaged backup. Everything else
+is deleted: the manifests, then data objects unreferenced by any kept
+manifest and older than `min_age`.
 
-Two guards hold data-object deletion back from in-flight passes. First, the
-pruner lists the target, then reads the source's latest manifest and spares
-every object in its closure (§3), counting checkpoint entries whether or not
-they have expired. Retiring them is source GC's job. An unreachable source
+Two guards hold data-object deletion back from in-flight passes, both derived
+from one source latest-manifest read after listing the target. First, the
+pruner spares every object in the source's latest closure (§3), counting
+checkpoint entries whether or not they have expired. Retiring them is source
+GC's job. Any failure reading the source fails closed for both guards and
 stops data-object deletion entirely. A pass's pin puts its adopted manifest
 in that closure, so a running pass's whole reference set is spared. Listing
 before reading makes the guard exact: any object at the target at list time
@@ -272,20 +282,21 @@ resolves through checkpoint entries already present at the read. Reusing
 objects found at the target, whether staged by a crashed pass or delivered
 early by an external copier (§8), is therefore safe.
 
-Second, while any checkpoint named for the target exists, the pruner deletes
-nothing newer than the oldest one's `create_time` less `min_age` (clock
-slack): staging follows pinning (§4), so a pass's fresh copies survive even
-when a checkpoint they support is deleted mid-pass and drops out of the
-source's closure. A crashed pass's pin expires and source GC strips it,
-freeing its orphans to the next prune. The WAL tail above the latest
-manifest is never pruned.
+Second, from that same source manifest's checkpoint list, while any
+checkpoint named for the target exists, the pruner deletes nothing newer than
+the oldest one's `create_time` less `min_age` (clock slack): staging follows
+pinning (§4), so a pass's fresh copies survive even when a checkpoint they
+support is deleted mid-pass and drops out of the source's closure. A crashed
+pass's pin expires and source GC strips it, freeing its orphans to the next
+prune. The WAL tail above the latest manifest is never pruned.
 
 Pruning deletes directly rather than using RFC-0026's boundary-gated delete
 operation. The mirror's manifest boundary already permits every historical
 manifest deletion, and prune still decides which restore points remain. A
-stale task re-creating a pruned manifest resurrects harmless litter, below
-latest and unreachable, that the next prune deletes; target commits carry
-no writer state to lose. Unset retention keeps everything. On a continuous
+stale task re-creating a pruned manifest lands below `latest`, unreachable to
+tailing readers and refused by restore when its data objects are absent, and
+is removed once its `LastModified` ages past `keep`; target commits carry no
+writer state to lose. Unset retention keeps everything. On a continuous
 target, a short `keep` bounds growth at roughly the source's active set plus
 one `keep` window of churn.
 
@@ -307,16 +318,23 @@ harmless: they count nowhere.
 Restore points map to wall-clock time by the manifest's sequence tracker, so
 `--at` accepts a manifest id or a timestamp. A timestamp selects the newest
 restore point at or before that time; resolution is bounded by the tracker's
-sampling interval (60s stock).
+sampling interval (60s stock). For timestamp lookups, restore skips a
+non-latest manifest referenced as checkpoint support by a newer manifest when
+its own data objects are present and only its own historical live checkpoints
+dangle. Any missing data object, or any incomplete closure on a manifest not
+referenced as support (including `latest`), fails rather than silently
+restoring older data.
 
 `sleet mirror restore <backup-url> <dest-url> --at <point>` is a one-shot
 pass with the chosen manifest as `L`, copying its closure to the destination
-and committing it. `--at` must name a restore point: a support manifest's
-own live entries may dangle, and restore fails rather than commit an
-incomplete closure. The destination must be empty; restore refuses anything
-else and never deletes, so rolling back in place means restoring to a fresh
-root and repointing clients. The destination is then an ordinary database at
-that point.
+and committing it. Before writing to the destination, restore verifies that
+every manifest and data object in the chosen closure exists at the backup.
+`--at` must name a complete restore point: a support manifest's own live
+entries may dangle, and restore fails without modifying the destination
+rather than commit an incomplete closure. The destination must be empty;
+restore refuses anything else and never deletes, so rolling back in place
+means restoring to a fresh root and repointing clients. The destination is
+then an ordinary database at that point.
 
 ## 8. Copiers
 
@@ -327,8 +345,11 @@ copier moves only `wal/` and `compacted/`.
   `copy_parallelism` objects at a time.
 - **`rclone`**: Sleet computes the object list per pass and drives
   `rclone copy --files-from` for the data directories, then commits
-  manifests itself. rclone never touches `manifest/`. The binary path is a
-  node flag (`--rclone`).
+  manifests itself. rclone never touches `manifest/`. Because rclone treats
+  `--files-from` as a filter and exits zero when listed source objects are
+  absent, Sleet HEAD-checks every listed object at the target after rclone
+  exits zero and restarts the pass on any miss. The binary path is a node
+  flag (`--rclone`).
 - **`external`**: bucket replication configured outside Sleet (S3 CRR/SRR,
   GCS Storage Transfer, Azure object replication) ships the data
   directories; the mirror task diffs the closure as usual, backfills missing

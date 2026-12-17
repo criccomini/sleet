@@ -3379,6 +3379,7 @@ dependencies = [
  "serde_json",
  "siphasher",
  "slatedb",
+ "slatedb-common",
  "slatedb-txn-obj",
  "tempfile",
  "thiserror 2.0.18",

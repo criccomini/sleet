@@ -2583,12 +2583,13 @@ async fn mirror_handles_tilde_in_database_paths() {
     db.close().await.unwrap();
 }
 
-/// Regression: a delayed stale manifest landing below `latest` with a fresh
-/// `LastModified` after its data objects were already pruned must not be
-/// kept as a restore point for `keep`, and `restore` must refuse incomplete
-/// manifests before writing anything to the destination.
+/// Regression: if a restore point inside `keep` loses one of its data
+/// objects, `prune` must keep the manifest and its remaining unshared
+/// objects (logging a warning) rather than cascading deletion into the
+/// damaged backup; `restore` still refuses it before writing anything,
+/// and `prune` cleans it up once it ages past `keep`.
 #[tokio::test(flavor = "multi_thread")]
-async fn prune_drops_incomplete_resurrected_manifest_and_restore_refuses_it() {
+async fn prune_keeps_damaged_restore_point_within_keep_and_restore_refuses_it() {
     use futures::TryStreamExt;
     let clock = TestClock::new(chrono::Utc::now());
     let source = handle(Arc::new(InMemory::new()), "memory:///src", "src");
@@ -2600,30 +2601,7 @@ async fn prune_drops_incomplete_resurrected_manifest_and_restore_refuses_it() {
         ..target_settings()
     };
 
-    // Epoch 1 at the source, synced to dest.
-    seed(&source, 1).await;
-    mirror::sync_pass(&source, &dest, "dr", &settings, None)
-        .await
-        .unwrap();
-    mirror::sync_pass(&source, &dest, "dr", &settings, None)
-        .await
-        .unwrap();
-    let early = dest.admin.read_manifest(None).await.unwrap().unwrap();
-    let early_bytes = dest
-        .store
-        .get(&layout::object_path(
-            &dest,
-            &layout::manifest_rel(early.id()),
-        ))
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-
-    // Advance past keep, write Epoch 2 and compact source SSTs away so
-    // Epoch 1's SST is no longer needed by the latest manifest.
-    clock.advance(Duration::from_secs(2 * 3600));
+    // Epoch 1 with two flushed L0 SSTs, synced to dest.
     seed(&source, 2).await;
     mirror::sync_pass(&source, &dest, "dr", &settings, None)
         .await
@@ -2631,88 +2609,74 @@ async fn prune_drops_incomplete_resurrected_manifest_and_restore_refuses_it() {
     mirror::sync_pass(&source, &dest, "dr", &settings, None)
         .await
         .unwrap();
+    let early = dest.admin.read_manifest(None).await.unwrap().unwrap();
+    let early_objs = layout::manifest_objects(&early);
+    assert!(
+        early_objs.compacted.len() >= 2,
+        "need at least two SSTs in early restore point"
+    );
 
-    // Simulate Epoch 1's exclusive SST already pruned, and a stale task
-    // resurrecting `early` with a fresh LastModified (< keep).
+    // Compact source SSTs into a sorted run so both of early's L0 SSTs
+    // become exclusive to early, then sync Epoch 2 within `keep`.
+    clock.advance(Duration::from_secs(300));
+    seed(&source, 1).await;
+    let mut coord = sleet::config::ResolvedServices::default().coordinator;
+    coord.poll_interval = Duration::from_millis(50);
+    coord.scheduler.min_compaction_sources = 2;
+    let mut workers = sleet::config::ResolvedServices::default().workers;
+    workers.compactions_poll_interval = Duration::from_millis(50);
+    let tok = tokio_util::sync::CancellationToken::new();
+    let c_tok = tok.clone();
+    let w_tok = tok.clone();
+    let src_c = handle(source.store.clone(), "memory:///src", "src");
+    let src_w = handle(source.store.clone(), "memory:///src", "src");
+    let c =
+        tokio::spawn(async move { sleet::services::run_coordinator(&src_c, &coord, c_tok).await });
+    let w =
+        tokio::spawn(async move { sleet::services::run_workers(&src_w, &workers, w_tok).await });
+    poll_until("source compacts", || async {
+        let m = source.admin.read_manifest(None).await.ok().flatten()?;
+        (!m.compacted().is_empty()).then_some(())
+    })
+    .await;
+    tok.cancel();
+    let _ = c.await;
+    let _ = w.await;
+    for cp in source.admin.list_checkpoints(None).await.unwrap() {
+        source.admin.delete_checkpoint(cp.id).await.unwrap();
+    }
+    mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap();
+
     let latest = dest.admin.read_manifest(None).await.unwrap().unwrap();
     let latest_objs = layout::manifest_objects(&latest);
-    let early_objs = layout::manifest_objects(&early);
-    // Drop one SST exclusive to early if any, otherwise drop a synthetic
-    // missing SST by picking any early SST not in latest; if source kept
-    // all L0s, delete one SST from dest only after updating latest via
-    // source compaction or verify directly on an incomplete manifest.
-    let victim = early_objs
+    let exclusive: Vec<String> = early_objs
         .compacted
         .difference(&latest_objs.compacted)
-        .next()
-        .cloned();
-    // Run source compaction if L0s weren't yet compacted so early has an
-    // exclusive SST.
-    let victim = match victim {
-        Some(v) => v,
-        None => {
-            // Write a synthetic earlier manifest referencing a missing SST,
-            // or compact source; deleting an SST only early references is
-            // simplest after a real compaction.
-            let mut coord = sleet::config::ResolvedServices::default().coordinator;
-            coord.poll_interval = Duration::from_millis(50);
-            coord.scheduler.min_compaction_sources = 2;
-            let mut workers = sleet::config::ResolvedServices::default().workers;
-            workers.compactions_poll_interval = Duration::from_millis(50);
-            let tok = tokio_util::sync::CancellationToken::new();
-            let c_tok = tok.clone();
-            let w_tok = tok.clone();
-            let src_c = handle(source.store.clone(), "memory:///src", "src");
-            let src_w = handle(source.store.clone(), "memory:///src", "src");
-            let c = tokio::spawn(async move {
-                sleet::services::run_coordinator(&src_c, &coord, c_tok).await
-            });
-            let w =
-                tokio::spawn(
-                    async move { sleet::services::run_workers(&src_w, &workers, w_tok).await },
-                );
-            poll_until("source compacts", || async {
-                let m = source.admin.read_manifest(None).await.ok().flatten()?;
-                (!m.compacted().is_empty()).then_some(())
-            })
-            .await;
-            tok.cancel();
-            let _ = c.await;
-            let _ = w.await;
-            for cp in source.admin.list_checkpoints(None).await.unwrap() {
-                source.admin.delete_checkpoint(cp.id).await.unwrap();
-            }
-            mirror::sync_pass(&source, &dest, "dr", &settings, None)
-                .await
-                .unwrap();
-            mirror::sync_pass(&source, &dest, "dr", &settings, None)
-                .await
-                .unwrap();
-            let latest2 = dest.admin.read_manifest(None).await.unwrap().unwrap();
-            let latest2_objs = layout::manifest_objects(&latest2);
-            early_objs
-                .compacted
-                .difference(&latest2_objs.compacted)
-                .next()
-                .expect("compaction retired at least one early L0 SST")
-                .clone()
-        }
-    };
+        .cloned()
+        .collect();
+    assert!(
+        exclusive.len() >= 2,
+        "expected at least two SSTs exclusive to early, got {exclusive:?}"
+    );
+    let lost_sst = &exclusive[0];
+    let surviving_sst = &exclusive[1];
 
-    // Delete early's retired SST, then re-PUT early with fresh LastModified.
+    // Damage the backup: one exclusive SST disappears while early is
+    // still inside `keep`.
     dest.store
-        .delete(&layout::object_path(&dest, &layout::compacted_rel(&victim)))
-        .await
-        .unwrap();
-    dest.store
-        .put(
-            &layout::object_path(&dest, &layout::manifest_rel(early.id())),
-            early_bytes.into(),
-        )
+        .delete(&layout::object_path(
+            &dest,
+            &layout::compacted_rel(lost_sst),
+        ))
         .await
         .unwrap();
 
-    // Restore explicitly targeting the incomplete manifest must refuse
+    // Restore explicitly targeting the damaged manifest must refuse
     // before writing anything to the destination.
     let scratch = handle(Arc::new(InMemory::new()), "memory:///scratch", "scratch");
     let err = mirror::restore(&dest, &scratch, RestorePoint::Manifest(early.id()))
@@ -2730,8 +2694,33 @@ async fn prune_drops_incomplete_resurrected_manifest_and_restore_refuses_it() {
         .unwrap();
     assert!(leftovers.is_empty(), "refused restore wrote {leftovers:?}");
 
-    // Prune must delete the incomplete non-latest manifest even though its
-    // LastModified is younger than `keep`.
+    // Advance past min_age while staying inside `keep`: prune must keep
+    // the damaged manifest and its remaining surviving SST rather than
+    // cascading deletion into the rest of the backup.
+    clock.advance(Duration::from_secs(600));
+    let report = mirror::prune::prune_at(&source, &dest, "dr", &settings, clock.now())
+        .await
+        .unwrap();
+    assert!(report.data_deletion_ran);
+    assert!(
+        dest.admin
+            .read_manifest(Some(early.id()))
+            .await
+            .unwrap()
+            .is_some(),
+        "damaged restore point inside keep must not be deleted by prune"
+    );
+    dest.store
+        .head(&layout::object_path(
+            &dest,
+            &layout::compacted_rel(surviving_sst),
+        ))
+        .await
+        .expect("surviving SST of damaged restore point must not be cascade-deleted");
+
+    // Once early ages past `keep`, normal retention reclaims it and its
+    // remaining exclusive SST.
+    clock.advance(Duration::from_secs(2 * 3600));
     let report = mirror::prune::prune_at(&source, &dest, "dr", &settings, clock.now())
         .await
         .unwrap();
@@ -2742,74 +2731,65 @@ async fn prune_drops_incomplete_resurrected_manifest_and_restore_refuses_it() {
             .await
             .unwrap()
             .is_none(),
-        "incomplete resurrected manifest must be pruned"
+        "aged-out manifest is pruned after keep expires"
+    );
+    assert!(
+        dest.store
+            .head(&layout::object_path(
+                &dest,
+                &layout::compacted_rel(surviving_sst),
+            ))
+            .await
+            .is_err(),
+        "aged-out exclusive SST is pruned after keep expires"
     );
 }
 
-/// Regression: `restore --at <timestamp>` must skip closure-support or
-/// incomplete manifests and pick the newest valid restore point at or
-/// before the timestamp.
-#[tokio::test(flavor = "multi_thread")]
-async fn restore_at_timestamp_skips_incomplete_support_manifests() {
-    let source = handle(Arc::new(InMemory::new()), "memory:///src", "src");
-    let backup = handle(Arc::new(InMemory::new()), "memory:///bak", "bak");
+/// Deterministic SlateDB `SystemClock` for tests that need distinct
+/// sequence-tracker timestamps without sleeping for the 60s sampling
+/// interval.
+#[derive(Debug)]
+struct FakeSystemClock(std::sync::atomic::AtomicI64);
 
-    // Epoch 1: valid restore point in backup.
-    seed(&source, 1).await;
-    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
-        .await
-        .unwrap();
-    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
-        .await
-        .unwrap();
-    let valid_point = backup
-        .admin
-        .read_manifest(None)
-        .await
-        .unwrap()
-        .unwrap()
-        .id();
+impl FakeSystemClock {
+    fn new(start: chrono::DateTime<chrono::Utc>) -> Self {
+        Self(std::sync::atomic::AtomicI64::new(start.timestamp_millis()))
+    }
 
-    // Epoch 2 with a checkpoint whose support manifest we then delete from
-    // the backup, making the newer manifest non-restorable (like a
-    // closure-support manifest with dangling history).
-    let snap = source
-        .admin
-        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
-            lifetime: None,
-            source: None,
-            name: Some("pinned".into()),
-        })
-        .await
-        .unwrap();
-    seed(&source, 1).await;
-    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
-        .await
-        .unwrap();
-    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
-        .await
-        .unwrap();
-    backup
-        .store
-        .delete(&layout::object_path(
-            &backup,
-            &layout::manifest_rel(snap.manifest_id),
-        ))
-        .await
-        .unwrap();
+    fn set(&self, at: chrono::DateTime<chrono::Utc>) {
+        self.0
+            .store(at.timestamp_millis(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
-    // Timestamp restore skips the broken newer manifest and restores the
-    // earlier valid restore point.
-    let dest = handle(Arc::new(InMemory::new()), "memory:///restored", "restored");
-    let outcome = mirror::restore(&backup, &dest, RestorePoint::Time(chrono::Utc::now()))
-        .await
-        .unwrap();
-    assert!(
-        outcome.manifest_id <= valid_point,
-        "expected an earlier valid restore point <= {valid_point}, got {}",
-        outcome.manifest_id
-    );
-    let db = slatedb::Db::builder(dest.path.clone(), dest.store.clone())
+impl slatedb_common::clock::SystemClock for FakeSystemClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        let ms = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        chrono::DateTime::from_timestamp_millis(ms).expect("valid timestamp")
+    }
+
+    fn sleep<'a>(
+        &'a self,
+        duration: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+
+    fn ticker<'a>(&'a self, duration: Duration) -> slatedb_common::clock::SystemClockTicker<'a> {
+        slatedb_common::clock::SystemClockTicker::new(self, duration)
+    }
+}
+
+async fn write_flushed_at(
+    db_handle: &DatabaseHandle,
+    clock: &Arc<FakeSystemClock>,
+    at: chrono::DateTime<chrono::Utc>,
+    key: &[u8],
+    value: &[u8],
+) {
+    clock.set(at);
+    let db = slatedb::Db::builder(db_handle.path.clone(), db_handle.store.clone())
+        .with_system_clock(clock.clone())
         .with_settings(slatedb::config::Settings {
             compactor_options: None,
             garbage_collector_options: None,
@@ -2818,6 +2798,388 @@ async fn restore_at_timestamp_skips_incomplete_support_manifests() {
         .build()
         .await
         .unwrap();
-    assert!(db.get(b"key-0-0").await.unwrap().is_some());
+    db.put(key, value).await.unwrap();
+    db.flush_with_options(slatedb::config::FlushOptions {
+        flush_type: slatedb::config::FlushType::MemTable,
+    })
+    .await
+    .unwrap();
     db.close().await.unwrap();
+}
+
+/// Regression: `restore --at <timestamp>` skips a genuine closure-support
+/// manifest whose own historical checkpoint dangles and selects the newest
+/// valid restore point at or before the timestamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_at_timestamp_skips_genuine_closure_support_manifest() {
+    let t0 = chrono::Utc::now() - chrono::Duration::minutes(10);
+    let t1 = t0 + chrono::Duration::seconds(120);
+    let t2 = t0 + chrono::Duration::seconds(240);
+    let clock = Arc::new(FakeSystemClock::new(t0));
+
+    let source = handle(Arc::new(InMemory::new()), "memory:///src", "src");
+    let backup = handle(Arc::new(InMemory::new()), "memory:///bak", "bak");
+
+    // Epoch 1 at t0: synced as a valid restore point.
+    write_flushed_at(&source, &clock, t0, b"epoch-1", b"v1").await;
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    let m1 = backup
+        .admin
+        .read_manifest(None)
+        .await
+        .unwrap()
+        .unwrap()
+        .id();
+
+    // Epoch 2 at t1: create cp0 at M_a, write again and create cp1 at M_b
+    // (which immutably carries cp0 -> M_a), then delete cp0 at the source.
+    write_flushed_at(&source, &clock, t1, b"epoch-2a", b"v2a").await;
+    let cp0 = source
+        .admin
+        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+            lifetime: None,
+            source: None,
+            name: Some("cp0".into()),
+        })
+        .await
+        .unwrap();
+    write_flushed_at(
+        &source,
+        &clock,
+        t1 + chrono::Duration::seconds(5),
+        b"epoch-2b",
+        b"v2b",
+    )
+    .await;
+    let cp1 = source
+        .admin
+        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+            lifetime: None,
+            source: None,
+            name: Some("cp1".into()),
+        })
+        .await
+        .unwrap();
+    source.admin.delete_checkpoint(cp0.id).await.unwrap();
+
+    // Epoch 3 at t2: synced to backup. The backup receives M_b as genuine
+    // closure support for cp1 (without M_a, since cp0 was deleted) and M2
+    // as the latest restore point.
+    write_flushed_at(&source, &clock, t2, b"epoch-3", b"v3").await;
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    let m2 = backup
+        .admin
+        .read_manifest(None)
+        .await
+        .unwrap()
+        .unwrap()
+        .id();
+    assert!(
+        backup
+            .admin
+            .read_manifest(Some(cp1.manifest_id))
+            .await
+            .unwrap()
+            .is_some(),
+        "support manifest M_b must exist in backup"
+    );
+    assert!(
+        backup
+            .admin
+            .read_manifest(Some(cp0.manifest_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "retired checkpoint manifest M_a must be absent from backup"
+    );
+
+    // Naming the support manifest directly must still fail.
+    let scratch = handle(Arc::new(InMemory::new()), "memory:///scratch", "scratch");
+    let err = mirror::restore(&backup, &scratch, RestorePoint::Manifest(cp1.manifest_id))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, mirror::MirrorError::NoRestorePoint { .. }));
+
+    // A timestamp between M_b (t1) and M2 (t2) skips genuine support
+    // manifest M_b and restores M1 (t0).
+    let dest_mid = handle(Arc::new(InMemory::new()), "memory:///mid", "mid");
+    let outcome = mirror::restore(
+        &backup,
+        &dest_mid,
+        RestorePoint::Time(t1 + chrono::Duration::seconds(60)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.manifest_id, m1);
+    let db = slatedb::Db::builder(dest_mid.path.clone(), dest_mid.store.clone())
+        .with_settings(slatedb::config::Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get(b"epoch-1").await.unwrap().as_deref(),
+        Some(&b"v1"[..])
+    );
+    assert_eq!(db.get(b"epoch-2a").await.unwrap(), None);
+    assert_eq!(db.get(b"epoch-3").await.unwrap(), None);
+    db.close().await.unwrap();
+
+    // A timestamp at or after t2 selects M2 (latest).
+    let dest_head = handle(Arc::new(InMemory::new()), "memory:///head", "head");
+    let outcome = mirror::restore(
+        &backup,
+        &dest_head,
+        RestorePoint::Time(t2 + chrono::Duration::seconds(60)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.manifest_id, m2);
+
+    // If the closure-support manifest itself is missing one of its own
+    // data objects, timestamp restore must fail loudly rather than
+    // masking missing data as a support skip.
+    let m1_manifest = backup.admin.read_manifest(Some(m1)).await.unwrap().unwrap();
+    let mb_manifest = backup
+        .admin
+        .read_manifest(Some(cp1.manifest_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let mb_only_sst = layout::manifest_objects(&mb_manifest)
+        .compacted
+        .difference(&layout::manifest_objects(&m1_manifest).compacted)
+        .next()
+        .expect("M_b has an SST not in M1")
+        .clone();
+    backup
+        .store
+        .delete(&layout::object_path(
+            &backup,
+            &layout::compacted_rel(&mb_only_sst),
+        ))
+        .await
+        .unwrap();
+    let dest_damaged = handle(Arc::new(InMemory::new()), "memory:///damaged", "damaged");
+    let err = mirror::restore(
+        &backup,
+        &dest_damaged,
+        RestorePoint::Time(t1 + chrono::Duration::seconds(60)),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, mirror::MirrorError::NoRestorePoint { .. }),
+        "expected NoRestorePoint on damaged support manifest, got {err:?}"
+    );
+}
+
+/// Regression: `restore --at <timestamp>` must fail loudly rather than
+/// silently falling back to an older epoch when a restore point (latest
+/// or non-latest) is missing data objects or has a broken checkpoint
+/// closure.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_at_timestamp_fails_on_damaged_restore_points() {
+    use futures::TryStreamExt;
+    let t0 = chrono::Utc::now() - chrono::Duration::minutes(10);
+    let t1 = t0 + chrono::Duration::seconds(120);
+    let t2 = t0 + chrono::Duration::seconds(240);
+    let clock = Arc::new(FakeSystemClock::new(t0));
+
+    let source = handle(Arc::new(InMemory::new()), "memory:///src", "src");
+    let backup = handle(Arc::new(InMemory::new()), "memory:///bak", "bak");
+
+    // Epoch 1 at t0.
+    write_flushed_at(&source, &clock, t0, b"epoch-1", b"v1").await;
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    let m1 = backup.admin.read_manifest(None).await.unwrap().unwrap();
+
+    // Epoch 2 at t1 with its own live checkpoint cp_mid (deleted before
+    // Epoch 3 so M2 is NOT referenced as support by M3).
+    write_flushed_at(&source, &clock, t1, b"epoch-2a", b"v2a").await;
+    let cp_mid = source
+        .admin
+        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+            lifetime: None,
+            source: None,
+            name: Some("cp-mid".into()),
+        })
+        .await
+        .unwrap();
+    write_flushed_at(
+        &source,
+        &clock,
+        t1 + chrono::Duration::seconds(5),
+        b"epoch-2b",
+        b"v2b",
+    )
+    .await;
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    let m2 = backup.admin.read_manifest(None).await.unwrap().unwrap();
+    source.admin.delete_checkpoint(cp_mid.id).await.unwrap();
+
+    // Epoch 3 at t2 with its own live checkpoint cp_head.
+    write_flushed_at(&source, &clock, t2, b"epoch-3a", b"v3a").await;
+    let cp_head = source
+        .admin
+        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+            lifetime: None,
+            source: None,
+            name: Some("cp-head".into()),
+        })
+        .await
+        .unwrap();
+    write_flushed_at(
+        &source,
+        &clock,
+        t2 + chrono::Duration::seconds(5),
+        b"epoch-3b",
+        b"v3b",
+    )
+    .await;
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    let m3 = backup.admin.read_manifest(None).await.unwrap().unwrap();
+
+    let assert_refused_cleanly = |ts: chrono::DateTime<chrono::Utc>, label: &'static str| {
+        let backup = handle(backup.store.clone(), "memory:///bak", "bak");
+        async move {
+            let dest = handle(Arc::new(InMemory::new()), "memory:///dst", "dst");
+            let err = mirror::restore(&backup, &dest, RestorePoint::Time(ts))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, mirror::MirrorError::NoRestorePoint { .. }),
+                "{label}: expected NoRestorePoint, got {err:?}"
+            );
+            let leftovers: Vec<_> = dest
+                .store
+                .list(Some(&dest.path))
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(
+                leftovers.is_empty(),
+                "{label}: refused restore left {leftovers:?}"
+            );
+        }
+    };
+
+    // 1. Latest restore point missing its live checkpoint's support manifest.
+    let head_pin_path = layout::object_path(&backup, &layout::manifest_rel(cp_head.manifest_id));
+    let head_pin_bytes = backup
+        .store
+        .get(&head_pin_path)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    backup.store.delete(&head_pin_path).await.unwrap();
+    assert_refused_cleanly(
+        t2 + chrono::Duration::seconds(60),
+        "latest missing checkpoint support",
+    )
+    .await;
+    backup
+        .store
+        .put(&head_pin_path, head_pin_bytes.into())
+        .await
+        .unwrap();
+
+    // 2. Latest restore point missing one of its own data objects.
+    let m2_objs = layout::manifest_objects(&m2);
+    let m3_objs = layout::manifest_objects(&m3);
+    let m3_sst = m3_objs
+        .compacted
+        .difference(&m2_objs.compacted)
+        .next()
+        .expect("m3 has its own SST")
+        .clone();
+    let m3_sst_path = layout::object_path(&backup, &layout::compacted_rel(&m3_sst));
+    let m3_sst_bytes = backup
+        .store
+        .get(&m3_sst_path)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    backup.store.delete(&m3_sst_path).await.unwrap();
+    assert_refused_cleanly(
+        t2 + chrono::Duration::seconds(60),
+        "latest missing data object",
+    )
+    .await;
+    backup
+        .store
+        .put(&m3_sst_path, m3_sst_bytes.into())
+        .await
+        .unwrap();
+
+    // 3. Non-latest restore point (not referenced as support by M3) missing
+    // its live checkpoint's support manifest.
+    let mid_pin_path = layout::object_path(&backup, &layout::manifest_rel(cp_mid.manifest_id));
+    let mid_pin_bytes = backup
+        .store
+        .get(&mid_pin_path)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    backup.store.delete(&mid_pin_path).await.unwrap();
+    assert_refused_cleanly(
+        t1 + chrono::Duration::seconds(60),
+        "non-latest restore point missing checkpoint support",
+    )
+    .await;
+    backup
+        .store
+        .put(&mid_pin_path, mid_pin_bytes.into())
+        .await
+        .unwrap();
+
+    // 4. Non-latest restore point missing one of its own data objects.
+    let m1_objs = layout::manifest_objects(&m1);
+    let m2_sst = m2_objs
+        .compacted
+        .difference(&m1_objs.compacted)
+        .next()
+        .expect("m2 has its own SST")
+        .clone();
+    let m2_sst_path = layout::object_path(&backup, &layout::compacted_rel(&m2_sst));
+    backup.store.delete(&m2_sst_path).await.unwrap();
+    assert_refused_cleanly(
+        t1 + chrono::Duration::seconds(60),
+        "non-latest restore point missing data object",
+    )
+    .await;
 }

@@ -127,9 +127,14 @@ The loader checks constraints the schema cannot express, including:
 
 Nodes reread `sleet.toml` and list `dbs/` every `config_poll`. A node that
 cannot read the new view keeps the last valid one. Registry listings include
-size and ETag. Empty files require no GET. Nodes refetch changed
-overrides. Returning to strict parsing also rechecks unchanged overrides
-in which the node previously skipped fields.
+size and ETag. Empty files require no GET; truncating an override file to
+empty clears its cached override so fleet defaults apply immediately. Nodes
+refetch changed overrides and re-validate unchanged cached overrides in memory
+against the current `sleet.toml`. Returning to strict parsing also rechecks
+unchanged overrides in which the node previously skipped fields. An invalid
+override keeps its last good version only while that version still validates
+against the current `sleet.toml`; otherwise the node disables that database
+with a warning, matching a fresh read.
 
 ## Heartbeats
 
@@ -159,20 +164,24 @@ A reader considers a node live when the heartbeat object is younger than
 `heartbeat_timeout`. The timestamp comes from object storage. Local clock skew
 can change when failover happens, but it does not create a safety dependency.
 
-A node always includes itself in its own live set. If its heartbeat appears
-stale, the node has no reliable proof that it should stop. Counting itself
-can cause duplicate work during a skewed view. Counting itself out can leave
-its current work idle.
+A node always includes itself in its own live set with its own configured
+services, overriding any stale or previous-role heartbeat entry in the
+listing. If its heartbeat appears stale, the node has no reliable proof that
+it should stop. Counting itself can cause duplicate work during a skewed view.
+Counting itself out can leave its current work idle.
 
 When a node changes its offered services, it writes a heartbeat under the new
 service suffix. Housekeeping deletes any older heartbeat with the same
 `node_id` and a different suffix. If two names are visible for one `node_id`,
-the youngest object wins.
+the object with the latest `LastModified` wins.
 
 A clean shutdown cancels owned tasks, waits up to 30 seconds for them to
 stop, then deletes the heartbeat. `sleet run` starts a clean shutdown on
-SIGINT or SIGTERM. Any node may delete heartbeats older than
-`10 * heartbeat_timeout`.
+SIGINT or SIGTERM. Any node may delete other nodes' heartbeats whose
+`LastModified` is at least `10 * heartbeat_timeout` behind its own heartbeat's
+`LastModified`; comparing object-store timestamps avoids deleting live peers
+under local clock skew, and housekeeping never deletes the node's own active
+heartbeat.
 
 ## Placement
 
