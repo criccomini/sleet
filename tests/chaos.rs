@@ -126,7 +126,7 @@ async fn skewed_reader_takes_over_everything_safely() {
     // `fast` reads heartbeat ages through a clock 30s in the future:
     // every peer looks long dead.
     let clock = TestClock::new(chrono::Utc::now() + chrono::Duration::seconds(30));
-    let (_, fast_root) = cluster.node_root();
+    let (fast_store, fast_root) = cluster.node_root();
     let fast_root = fast_root.with_clock(clock);
     cluster.spawn_on("fast", &[Service::Gc], fast_root);
     cluster.spawn("sane", &[Service::Gc]);
@@ -147,11 +147,16 @@ async fn skewed_reader_takes_over_everything_safely() {
     })
     .await;
 
-    // The overlap is stable, not a crash loop: hold, then require the
-    // same steady state again (poll-based: parallel test load can
-    // starve heartbeats transiently, which is itself a legal skew).
+    // The skewed node must not delete its own heartbeat or sane's heartbeat
+    // even though its local clock skew (30s) exceeds 10 * heartbeat_timeout (20s).
+    let deletes_before = fast_store.counters().count(Op::Delete);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!cluster.any_node_died());
+    assert_eq!(
+        fast_store.counters().count(Op::Delete) - deletes_before,
+        0,
+        "skewed node must not delete live heartbeats"
+    );
     poll_until("overlap steady after hold", || async {
         (cluster.task_count("fast", &[Service::Gc]).await == dbs.len() as u64
             && cluster.task_count("sane", &[Service::Gc]).await == sane_share)

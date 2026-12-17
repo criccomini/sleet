@@ -12,7 +12,7 @@ use slatedb::seq_tracker::FindOption;
 
 use super::MirrorError;
 use super::copier::Copier;
-use super::layout::{self, ManifestObjects, object_path};
+use super::layout::{self, ManifestCache, ManifestObjects, object_path};
 use crate::config::{CopierKind, ResolvedMirrorTarget};
 use crate::services::DatabaseHandle;
 
@@ -73,58 +73,20 @@ pub async fn restore(
             url: backup.url.clone(),
         });
     }
-    let chosen = resolve_point(backup, &manifests, &point).await?;
-    let manifest = backup
-        .admin
-        .read_manifest(Some(chosen))
-        .await?
-        .ok_or_else(|| MirrorError::NoRestorePoint {
-            at: format!("{point:?}"),
-            reason: format!("manifest {chosen} vanished from the backup"),
-        })?;
-
-    // The closure, read wholly from the backup. A support manifest's
-    // own live entries may dangle; restore fails rather than commit an
-    // incomplete closure.
     let now = Utc::now();
-    let mut members: BTreeMap<u64, ManifestObjects> = BTreeMap::new();
-    members.insert(chosen, layout::manifest_objects(&manifest));
-    for cp in manifest.checkpoints() {
-        if !layout::checkpoint_live(cp, now) || cp.manifest_id == chosen {
-            continue;
-        }
-        match backup.admin.read_manifest(Some(cp.manifest_id)).await? {
-            Some(pinned) => {
-                members.insert(cp.manifest_id, layout::manifest_objects(&pinned));
-            }
-            None => {
-                return Err(MirrorError::NoRestorePoint {
-                    at: format!("{point:?}"),
-                    reason: format!(
-                        "manifest {chosen} is closure support, not a restore point: its live \
-                         checkpoint pins manifest {}, which the backup no longer has",
-                        cp.manifest_id
-                    ),
-                });
-            }
-        }
-    }
+    let resolved = resolve_point(backup, &manifests, &point, now).await?;
 
     // Copy the closure's data objects, then commit the manifests in
     // ascending id order, the restore point last.
-    let mut objects = ManifestObjects::default();
-    for member in members.values() {
-        objects.extend(member);
-    }
     let settings = ResolvedMirrorTarget {
         copier: CopierKind::Builtin,
         ..ResolvedMirrorTarget::default()
     };
     let copier = Copier::new(&settings, None, backup, dest);
-    let copied = copier.copy(&objects.rel_names()).await?;
+    let copied = copier.copy(&resolved.objects.rel_names()).await?;
 
     let mut committed = 0;
-    for &id in members.keys() {
+    for &id in resolved.members.keys() {
         let rel = layout::manifest_rel(id);
         let bytes = backup
             .store
@@ -142,64 +104,162 @@ pub async fn restore(
         committed += 1;
     }
     Ok(RestoreOutcome {
-        manifest_id: chosen,
+        manifest_id: resolved.manifest_id,
         manifests_committed: committed,
         copied_objects: copied.objects,
         copied_bytes: copied.bytes,
     })
 }
 
-/// Resolve `--at` to a manifest id. Restore points map to wall-clock
-/// time by the manifest's sequence tracker: each candidate manifest's
-/// recorded state maps to the newest tracked time at or below it, and
-/// the newest manifest within `--at` wins. The tracker samples one
-/// entry per interval (60s stock), so resolution is bounded by that
-/// granularity.
+struct ResolvedPoint {
+    manifest_id: u64,
+    members: BTreeMap<u64, ManifestObjects>,
+    objects: ManifestObjects,
+}
+
+/// Build and verify the one-level closure of `manifest` wholly against
+/// `backup`. Returns `Ok(Err(reason))` if a live checkpoint's pinned
+/// manifest or any closure data object is missing (for example, a
+/// closure-support manifest or stale incomplete manifest).
+async fn complete_closure(
+    backup: &DatabaseHandle,
+    manifest: &slatedb::VersionedManifest,
+    now: DateTime<Utc>,
+    cache: &mut ManifestCache,
+) -> Result<Result<(BTreeMap<u64, ManifestObjects>, ManifestObjects), String>, MirrorError> {
+    let id = manifest.id();
+    let mut members: BTreeMap<u64, ManifestObjects> = BTreeMap::new();
+    members.insert(id, layout::manifest_objects(manifest));
+    for cp in manifest.checkpoints() {
+        if !layout::checkpoint_live(cp, now) || cp.manifest_id == id {
+            continue;
+        }
+        match cache.read(backup, cp.manifest_id).await? {
+            Some(pinned) => {
+                members.insert(cp.manifest_id, layout::manifest_objects(pinned));
+            }
+            None => {
+                return Ok(Err(format!(
+                    "manifest {id} is closure support, not a restore point: its live \
+                     checkpoint pins manifest {}, which the backup no longer has",
+                    cp.manifest_id
+                )));
+            }
+        }
+    }
+    let mut objects = ManifestObjects::default();
+    for member in members.values() {
+        objects.extend(member);
+    }
+    let misses = layout::head_misses(backup, objects.rel_names(), |rel| rel.clone()).await?;
+    if let Some(missing) = misses.first() {
+        return Ok(Err(format!(
+            "manifest {id} is incomplete: data object {missing} is missing from the backup"
+        )));
+    }
+    Ok(Ok((members, objects)))
+}
+
+/// Resolve `--at` to a valid restore point and its verified closure.
+/// Restore points map to wall-clock time by the manifest's sequence
+/// tracker: each candidate manifest's recorded state maps to the newest
+/// tracked time at or below it, and the newest complete restore point
+/// within `--at` wins (skipping closure-support or incomplete manifests).
+/// The tracker samples one entry per interval (60s stock), so resolution
+/// is bounded by that granularity.
 async fn resolve_point(
     backup: &DatabaseHandle,
     manifests: &[(u64, object_store::ObjectMeta)],
     point: &RestorePoint,
-) -> Result<u64, MirrorError> {
+    now: DateTime<Utc>,
+) -> Result<ResolvedPoint, MirrorError> {
     let latest = manifests.last().expect("nonempty").0;
+    let mut cache = ManifestCache::default();
     match point {
-        RestorePoint::Latest => Ok(latest),
+        RestorePoint::Latest => {
+            let manifest = cache.read(backup, latest).await?.cloned().ok_or_else(|| {
+                MirrorError::NoRestorePoint {
+                    at: format!("{point:?}"),
+                    reason: format!("manifest {latest} vanished from the backup"),
+                }
+            })?;
+            match complete_closure(backup, &manifest, now, &mut cache).await? {
+                Ok((members, objects)) => Ok(ResolvedPoint {
+                    manifest_id: latest,
+                    members,
+                    objects,
+                }),
+                Err(reason) => Err(MirrorError::NoRestorePoint {
+                    at: format!("{point:?}"),
+                    reason,
+                }),
+            }
+        }
         RestorePoint::Manifest(id) => {
-            if manifests.iter().any(|(m, _)| m == id) {
-                Ok(*id)
-            } else {
-                Err(MirrorError::NoRestorePoint {
+            if !manifests.iter().any(|(m, _)| m == id) {
+                return Err(MirrorError::NoRestorePoint {
                     at: id.to_string(),
                     reason: format!("the backup has no manifest {id}"),
-                })
+                });
+            }
+            let manifest = cache.read(backup, *id).await?.cloned().ok_or_else(|| {
+                MirrorError::NoRestorePoint {
+                    at: format!("{point:?}"),
+                    reason: format!("manifest {id} vanished from the backup"),
+                }
+            })?;
+            match complete_closure(backup, &manifest, now, &mut cache).await? {
+                Ok((members, objects)) => Ok(ResolvedPoint {
+                    manifest_id: *id,
+                    members,
+                    objects,
+                }),
+                Err(reason) => Err(MirrorError::NoRestorePoint {
+                    at: format!("{point:?}"),
+                    reason,
+                }),
             }
         }
         RestorePoint::Time(ts) => {
-            let head = backup
-                .admin
-                .read_manifest(Some(latest))
+            let tracker = cache
+                .read(backup, latest)
                 .await?
                 .ok_or_else(|| MirrorError::NotADatabase {
                     url: backup.url.clone(),
-                })?;
+                })?
+                .sequence_tracker()
+                .clone();
+            let mut last_incomplete: Option<String> = None;
             for (id, _) in manifests.iter().rev() {
-                let Some(m) = backup.admin.read_manifest(Some(*id)).await? else {
+                let Some(m) = cache.read(backup, *id).await?.cloned() else {
                     continue;
                 };
                 // A manifest whose state precedes every tracked entry
                 // maps nowhere; skip it rather than guess.
-                let Some(m_ts) = head
-                    .sequence_tracker()
-                    .find_ts(m.last_l0_seq(), FindOption::RoundDown)
-                else {
+                let Some(m_ts) = tracker.find_ts(m.last_l0_seq(), FindOption::RoundDown) else {
                     continue;
                 };
-                if m_ts <= *ts {
-                    return Ok(*id);
+                if m_ts > *ts {
+                    continue;
+                }
+                match complete_closure(backup, &m, now, &mut cache).await? {
+                    Ok((members, objects)) => {
+                        return Ok(ResolvedPoint {
+                            manifest_id: *id,
+                            members,
+                            objects,
+                        });
+                    }
+                    Err(reason) => {
+                        last_incomplete = Some(reason);
+                    }
                 }
             }
             Err(MirrorError::NoRestorePoint {
                 at: ts.to_rfc3339(),
-                reason: "the timestamp predates the backup's tracked history".to_string(),
+                reason: last_incomplete.unwrap_or_else(|| {
+                    "the timestamp predates the backup's tracked history".into()
+                }),
             })
         }
     }

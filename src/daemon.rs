@@ -121,13 +121,15 @@ pub fn owned_assignments(
     state: &FleetState,
 ) -> HashMap<Assignment, Arc<ResolvedServices>> {
     let mut nodes = node_view(entries, state.config.node.heartbeat_timeout.0);
-    if !nodes.iter().any(|n| n.node_id == node_id) {
-        nodes.push(crate::root::NodeView {
-            node_id: node_id.to_string(),
-            services: services.to_vec(),
-            age: Duration::ZERO,
-        });
-    }
+    // Always count this node live with its own configured services, even if
+    // its heartbeat reads stale or a previous role's heartbeat is still in
+    // the listing.
+    nodes.retain(|n| n.node_id != node_id);
+    nodes.push(crate::root::NodeView {
+        node_id: node_id.to_string(),
+        services: services.to_vec(),
+        age: Duration::ZERO,
+    });
     let mut owned = HashMap::new();
     for (url, db) in &state.databases {
         let resolved = Arc::new(state.config.resolve(Some(db)));
@@ -296,12 +298,27 @@ impl Node {
 
     /// Delete this node's old-named heartbeats (a role change) and any
     /// heartbeat dead for 10x `heartbeat_timeout`.
+    ///
+    /// Long-dead ages are measured against this node's own just-written
+    /// heartbeat so both timestamps come from the object store's clock: a
+    /// skewed local clock must never wipe out live peers or this node's
+    /// own heartbeat.
     async fn housekeeping(&self, entries: &[HeartbeatEntry], state: &FleetState) {
         let own = self.root.node_path(&self.object_name);
-        let long_dead = state.config.node.heartbeat_timeout.0 * 10;
+        let long_dead = state.config.node.heartbeat_timeout.0.saturating_mul(10);
+        let own_modified = entries
+            .iter()
+            .find(|entry| entry.location == own)
+            .map(|entry| entry.last_modified);
         for entry in entries {
-            let stale_own = entry.node_id == self.options.node_id && entry.location != own;
-            if (stale_own || entry.age >= long_dead)
+            if entry.location == own {
+                continue;
+            }
+            let stale_own = entry.node_id == self.options.node_id;
+            let expired = own_modified.is_some_and(|now| {
+                (now - entry.last_modified).to_std().unwrap_or_default() >= long_dead
+            });
+            if (stale_own || expired)
                 && let Err(e) = self.root.store().delete(&entry.location).await
             {
                 warn!("failed to delete heartbeat {}: {e}", entry.location);
@@ -542,6 +559,7 @@ mod tests {
             node_id: node_id.into(),
             services: services.to_vec(),
             age: Duration::from_secs(age_secs),
+            last_modified: chrono::Utc::now() - chrono::Duration::seconds(age_secs as i64),
             location: StorePath::from(format!(
                 "fleet/nodes/{}",
                 heartbeat::object_name(node_id, services)
@@ -700,8 +718,12 @@ mod tests {
             entry("n3", &[Service::Gc], 1), // does not offer mirror
         ];
         let mut owners_seen = Vec::new();
-        for id in ["n1", "n2", "n3"] {
-            let owned = node(id, &Service::ALL).owned_assignments(&entries, &dbs);
+        for (id, offered) in [
+            ("n1", Service::ALL.as_slice()),
+            ("n2", Service::ALL.as_slice()),
+            ("n3", [Service::Gc].as_slice()),
+        ] {
+            let owned = node(id, offered).owned_assignments(&entries, &dbs);
             for target in ["dr", "backup"] {
                 let key = (
                     "s3://b/db1".to_string(),
@@ -843,5 +865,79 @@ mod tests {
         token.cancel();
         handle.await.unwrap();
         assert!(states.lock().unwrap().is_empty());
+    }
+
+    /// A node restarting with narrower `--services` never runs its old
+    /// role's services even when the old heartbeat is still visible in
+    /// the listing.
+    #[test]
+    fn owned_assignments_uses_configured_services_over_stale_self_heartbeat() {
+        let dbs = state(&[("s3://b/db1", DatabaseConfig::default())]);
+        let entries = vec![entry("n1", &Service::ALL, 0)];
+        let owned = node("n1", &[Service::Gc]).owned_assignments(&entries, &dbs);
+        assert!(owned.contains_key(&("s3://b/db1".into(), Service::Gc, None)));
+        assert!(!owned.contains_key(&("s3://b/db1".into(), Service::CompactorCoordinator, None)));
+        assert!(!owned.contains_key(&("s3://b/db1".into(), Service::CompactionWorkers, None)));
+    }
+
+    /// A node whose local clock is far ahead of object storage must not
+    /// delete its own heartbeat or live peers' heartbeats, while still
+    /// deleting genuinely long-dead peers and its own old role-change
+    /// heartbeats.
+    #[tokio::test]
+    async fn housekeeping_ignores_local_clock_skew() {
+        use crate::root::Clock;
+        use crate::testing::TestClock;
+        let store_clock = TestClock::new(chrono::Utc::now());
+        let store = TestStore::in_memory_at(store_clock.clone());
+        // Local reader clock is 1 hour ahead of the object store clock.
+        let skewed_clock = TestClock::new(store_clock.now() + chrono::Duration::hours(1));
+        let root = FleetRoot::from_parts(store.clone(), StorePath::from("fleet"), "memory:///f")
+            .with_clock(skewed_clock);
+
+        let dead_path = root.node_path(&heartbeat::object_name("dead", &[Service::Gc]));
+        store.put(&dead_path, "{}".into()).await.unwrap();
+        // Advance the store clock past 10 * heartbeat_timeout (300s).
+        store_clock.advance(Duration::from_secs(400));
+
+        let live_path = root.node_path(&heartbeat::object_name("peer", &[Service::Gc]));
+        store.put(&live_path, "{}".into()).await.unwrap();
+        let old_self_path = root.node_path(&heartbeat::object_name("self", &Service::ALL));
+        store.put(&old_self_path, "{}".into()).await.unwrap();
+
+        let options = NodeOptions {
+            node_id: "self".into(),
+            services: vec![Service::Gc],
+            ..NodeOptions::default()
+        };
+        let n = Node {
+            object_name: heartbeat::object_name(&options.node_id, &options.services),
+            mirror_jobs: Arc::new(Semaphore::new(1)),
+            states: TaskStates::default(),
+            root: root.clone(),
+            options,
+        };
+        n.put_heartbeat().await;
+        let own_path = root.node_path(&n.object_name);
+
+        let entries = root.list_heartbeats().await.unwrap();
+        n.housekeeping(&entries, &state(&[])).await;
+
+        assert!(
+            store.head(&own_path).await.is_ok(),
+            "own heartbeat survives"
+        );
+        assert!(
+            store.head(&live_path).await.is_ok(),
+            "live peer heartbeat survives despite local clock skew"
+        );
+        assert!(
+            store.head(&old_self_path).await.is_err(),
+            "stale role-change heartbeat is deleted"
+        );
+        assert!(
+            store.head(&dead_path).await.is_err(),
+            "genuinely long-dead peer heartbeat is deleted"
+        );
     }
 }

@@ -43,8 +43,21 @@ pub fn compacted_rel(ulid: &str) -> String {
 }
 
 /// The store path of a relative object name under a database root.
+///
+/// `wal/` and `compacted/` follow SlateDB's `PathResolver`, which
+/// constructs paths via `Path::from(format!("{}/...", root_path))`.
+/// `manifest/` and `gc/` follow `slatedb-txn-obj`, which joins segments
+/// onto `root_path` without re-encoding characters like `~` or `%` in
+/// `root_path`.
 pub fn object_path(db: &DatabaseHandle, rel: &str) -> StorePath {
-    StorePath::from(format!("{}/{}", db.path, rel))
+    let dir = rel.split('/').next().unwrap_or(rel);
+    if matches!(dir, WAL_DIR | COMPACTED_DIR) {
+        StorePath::from(format!("{}/{}", db.path, rel))
+    } else {
+        rel.split('/')
+            .filter(|segment| !segment.is_empty())
+            .fold(db.path.clone(), |path, segment| path.join(segment))
+    }
 }
 
 /// Concurrent HEADs while a candidate list is probed at a store.
@@ -98,7 +111,7 @@ pub fn parse_compacted_name(name: &str) -> Option<String> {
 /// LIST one directory under a database root, treating a missing prefix
 /// as empty.
 async fn list_dir(db: &DatabaseHandle, dir: &str) -> Result<Vec<ObjectMeta>, MirrorError> {
-    let prefix = StorePath::from(format!("{}/{dir}", db.path));
+    let prefix = object_path(db, dir);
     match db.store.list(Some(&prefix)).try_collect().await {
         Ok(metas) => Ok(metas),
         Err(object_store::Error::NotFound { .. }) => Ok(Vec::new()),

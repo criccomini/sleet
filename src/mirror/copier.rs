@@ -164,6 +164,18 @@ impl<'a> Copier<'a> {
                 output.status
             )));
         }
+        // rclone treats `--files-from` as a filter and exits zero even when
+        // listed source objects are missing (for example, after source GC
+        // races a rival unpin or lapsed pin). Verify every object landed at
+        // the destination before letting the pass commit a manifest.
+        let misses =
+            layout::head_misses(self.dest, names.iter().cloned(), |name| name.clone()).await?;
+        if let Some(missing) = misses.first() {
+            return Err(MirrorError::Store(object_store::Error::NotFound {
+                path: object_path(self.source, missing).to_string(),
+                source: format!("rclone exited zero without copying {missing}").into(),
+            }));
+        }
         Ok(Copied {
             objects: names.len() as u64,
             bytes: 0,

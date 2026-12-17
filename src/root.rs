@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use object_store::path::Path as StorePath;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
@@ -149,6 +149,7 @@ impl FleetRoot {
                 node_id,
                 services,
                 age,
+                last_modified: meta.last_modified,
                 location: meta.location,
             });
         }
@@ -174,6 +175,8 @@ pub struct HeartbeatEntry {
     pub services: Vec<Service>,
     /// The heartbeat's age: the reader's clock minus `LastModified`.
     pub age: Duration,
+    /// The heartbeat's object-store `LastModified` timestamp.
+    pub last_modified: DateTime<Utc>,
     /// The heartbeat object's path.
     pub location: StorePath,
 }
@@ -190,12 +193,17 @@ pub struct NodeView {
 }
 
 /// The youngest heartbeat per node id: when a node briefly has two
-/// names (a role change), the youngest wins.
+/// names (a role change), the youngest wins. Compares object-store
+/// `last_modified` directly so heartbeats written ahead of a lagging
+/// local clock still order accurately.
 pub fn youngest_per_node(entries: &[HeartbeatEntry]) -> BTreeMap<&str, &HeartbeatEntry> {
     let mut by_id: BTreeMap<&str, &HeartbeatEntry> = BTreeMap::new();
     for entry in entries {
         match by_id.get(entry.node_id.as_str()) {
-            Some(existing) if existing.age <= entry.age => {}
+            Some(existing)
+                if existing.last_modified > entry.last_modified
+                    || (existing.last_modified == entry.last_modified
+                        && existing.age <= entry.age) => {}
             _ => {
                 by_id.insert(&entry.node_id, entry);
             }
@@ -375,9 +383,11 @@ impl ConfigPoller {
     }
 
     /// The effective `DatabaseConfig` for one registry file: empty files
-    /// never need a GET. Strict mode rechecks cached files that skipped
-    /// unknown fields. Invalid files keep their last good version or
-    /// disable the database.
+    /// never need a GET. Cached files are re-validated against the current
+    /// fleet config without refetching; strict mode rechecks cached files
+    /// that skipped unknown fields. Invalid files keep their last good
+    /// version (if still valid under the current fleet config) or disable
+    /// the database.
     async fn file_config(
         &mut self,
         root: &FleetRoot,
@@ -386,6 +396,7 @@ impl ConfigPoller {
         warnings: &mut Vec<String>,
     ) -> DatabaseConfig {
         if meta.size == 0 {
+            self.files.remove(name);
             return DatabaseConfig::default();
         }
         if let Some(cached) = self.files.get(name)
@@ -394,7 +405,18 @@ impl ConfigPoller {
             && (!cached.has_unknown_fields || self.config.allow_unknown_fields)
             && let Some(config) = &cached.config
         {
-            return config.clone();
+            return match self.config.validate_database(config) {
+                Ok(()) => config.clone(),
+                Err(e) => {
+                    warnings.push(format!(
+                        "invalid registry entry {name}: {e}; database disabled"
+                    ));
+                    DatabaseConfig {
+                        services: Some(Vec::new()),
+                        ..DatabaseConfig::default()
+                    }
+                }
+            };
         }
         let body = match root.store().get(&meta.location).await {
             Ok(get) => get.bytes().await,
@@ -424,6 +446,7 @@ impl ConfigPoller {
             Err(e) => {
                 if let Some(cached) = self.files.get(name)
                     && let Some(config) = &cached.config
+                    && self.config.validate_database(config).is_ok()
                 {
                     warnings.push(format!(
                         "invalid registry entry {name}: {e}; keeping last good"
@@ -745,23 +768,27 @@ mod tests {
 
     #[tokio::test]
     async fn node_view_dedups_youngest_and_drops_dead() {
+        let now = Utc::now();
         let entries = vec![
             HeartbeatEntry {
                 node_id: "a".into(),
                 services: vec![Service::Gc],
                 age: Duration::from_secs(5),
+                last_modified: now - chrono::Duration::seconds(5),
                 location: StorePath::from("nodes/a.g.json"),
             },
             HeartbeatEntry {
                 node_id: "a".into(),
                 services: Service::ALL.to_vec(),
                 age: Duration::from_secs(2),
+                last_modified: now - chrono::Duration::seconds(2),
                 location: StorePath::from("nodes/a.cgw.json"),
             },
             HeartbeatEntry {
                 node_id: "dead".into(),
                 services: Service::ALL.to_vec(),
                 age: Duration::from_secs(120),
+                last_modified: now - chrono::Duration::seconds(120),
                 location: StorePath::from("nodes/dead.cgw.json"),
             },
         ];
@@ -769,5 +796,151 @@ mod tests {
         assert_eq!(view.len(), 1);
         assert_eq!(view[0].node_id, "a");
         assert_eq!(view[0].services, Service::ALL.to_vec());
+    }
+
+    #[test]
+    fn youngest_per_node_orders_by_last_modified_when_ahead_of_local_clock() {
+        // Object-store clock ahead of local clock: both ages clamp to zero,
+        // so last_modified must still select the newer role-change heartbeat
+        // even when its service letters sort after the old name.
+        let now = Utc::now();
+        let entries = vec![
+            HeartbeatEntry {
+                node_id: "a".into(),
+                services: vec![Service::Gc],
+                age: Duration::ZERO,
+                last_modified: now + chrono::Duration::seconds(1),
+                location: StorePath::from("nodes/a.g.json"),
+            },
+            HeartbeatEntry {
+                node_id: "a".into(),
+                services: vec![Service::Mirror],
+                age: Duration::ZERO,
+                last_modified: now + chrono::Duration::seconds(2),
+                location: StorePath::from("nodes/a.m.json"),
+            },
+        ];
+        let view = node_view(&entries, Duration::from_secs(30));
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].services, vec![Service::Mirror]);
+    }
+
+    #[tokio::test]
+    async fn fleet_config_change_revalidates_cached_database_overrides() {
+        use crate::testing::{Op, TestStore};
+        let store = TestStore::in_memory();
+        let root = FleetRoot::from_parts(store.clone(), StorePath::from("fleet"), "memory:///f");
+        let url = "s3://b/db";
+        let db_path = root.database_path(url);
+
+        put(
+            &root,
+            &root.config_path(),
+            "[database.mirror.targets.dr]\nurl = 's3://dr/db'\n",
+        )
+        .await;
+        put(
+            &root,
+            &db_path,
+            "[compactor-coordinator.scheduler]\nmax_compaction_sources = 6\n\
+             [mirror.targets.dr]\nmode = 'periodic'\n",
+        )
+        .await;
+
+        let mut poller = ConfigPoller::default();
+        let state = poller.poll(&root).await;
+        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
+        assert!(
+            !state
+                .config
+                .resolve(state.databases.get(url))
+                .services
+                .is_empty()
+        );
+
+        // Raise min_compaction_sources in sleet.toml above the cached
+        // database's max_compaction_sources without touching the db file.
+        let gets_before = store.counters().count(Op::Get);
+        put(
+            &root,
+            &root.config_path(),
+            "[database.compactor-coordinator.scheduler]\nmin_compaction_sources = 7\n",
+        )
+        .await;
+        let state = poller.poll(&root).await;
+        // Only sleet.toml is fetched; the cached override is re-validated in memory.
+        assert_eq!(store.counters().count(Op::Get), gets_before + 1);
+        assert!(
+            state
+                .config
+                .resolve(state.databases.get(url))
+                .services
+                .is_empty(),
+            "cached override invalid under new fleet config must be disabled"
+        );
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|w| w.contains("min_compaction_sources") && w.contains("disabled")),
+            "{:?}",
+            state.warnings
+        );
+
+        // Restoring a compatible sleet.toml re-enables the cached override
+        // without refetching it.
+        let gets_before = store.counters().count(Op::Get);
+        put(
+            &root,
+            &root.config_path(),
+            "[database.mirror.targets.dr]\nurl = 's3://dr/db'\n",
+        )
+        .await;
+        let state = poller.poll(&root).await;
+        assert_eq!(store.counters().count(Op::Get), gets_before + 1);
+        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
+        assert!(
+            !state
+                .config
+                .resolve(state.databases.get(url))
+                .services
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn truncating_override_to_empty_clears_stale_cache() {
+        let root = root();
+        let url = "s3://b/db";
+        let db_path = root.database_path(url);
+        let mut poller = ConfigPoller::default();
+
+        put(&root, &db_path, "services = ['gc']").await;
+        let state = poller.poll(&root).await;
+        assert_eq!(
+            state.config.resolve(state.databases.get(url)).services,
+            vec![Service::Gc]
+        );
+
+        // Truncate to empty (fleet defaults).
+        put(&root, &db_path, "").await;
+        let state = poller.poll(&root).await;
+        assert_eq!(
+            state.config.resolve(state.databases.get(url)).services,
+            Service::ALL.to_vec()
+        );
+
+        // Subsequent invalid edit must disable rather than resurrect the
+        // stale pre-truncation `services = ['gc']` override.
+        put(&root, &db_path, "nope = 1").await;
+        let state = poller.poll(&root).await;
+        assert!(
+            state
+                .config
+                .resolve(state.databases.get(url))
+                .services
+                .is_empty()
+        );
+        assert!(state.warnings.iter().any(|w| w.contains("disabled")));
     }
 }

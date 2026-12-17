@@ -18,7 +18,7 @@ use object_store::{ObjectStoreExt, PutMode, PutOptions};
 use slatedb::VersionedManifest;
 use slatedb::config::CheckpointOptions;
 use slatedb_txn_obj::object_store::ObjectStoreBoundaryObject;
-use slatedb_txn_obj::{BoundaryObject, MonotonicId};
+use slatedb_txn_obj::{BoundaryObject, MonotonicId, TransactionalObjectError};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -55,6 +55,7 @@ pub struct PassOutcome {
 
 /// A pass-internal failure: either restart the pass from the watermark
 /// or fail the sync call.
+#[derive(Debug)]
 enum PassError {
     /// Re-run the whole pass; the world moved underneath it.
     Restart(String),
@@ -154,38 +155,38 @@ async fn pass_once(
 
     // 3. Diff the closure of L against W's.
     let seeding = watermark.is_none();
-    let mut diff = diff_against_watermark(source, &head, watermark.as_ref(), cache).await?;
+    let diff = diff_against_watermark(source, &head, watermark.as_ref(), cache).await?;
     let work = plan_work(copier, dest, &diff, seeding).await?;
     if work.is_empty() {
         // Checkpoint-only change: everything the commit references is
         // protected without a pin (step 3): commit directly.
-        return commit(source, dest, &diff, &head, Copied::default()).await;
+        return commit(source, dest, &diff, &head, Copied::default(), false).await;
     }
 
     // 4. Pin and copy. The checkpoint pins the manifest its own
     // creation commits, so the pass adopts that manifest as L and
     // rediffs; nothing is copied yet, so the slip costs a few manifest
-    // reads.
+    // reads. Everything after Pin::create stays inside the result block
+    // so every restart or failure path unpins.
     let mut pin = Pin::create(source, target_name, settings.checkpoint_lifetime).await?;
-    head = match cache.read(source, pin.manifest_id).await? {
-        Some(m) => m.clone(),
-        None => {
-            pin.delete(source).await;
-            return Err(PassError::Restart(
-                "the pin's own manifest already vanished".into(),
-            ));
-        }
-    };
-    diff = diff_against_watermark(source, &head, watermark.as_ref(), cache).await?;
-    let work = plan_work(copier, dest, &diff, seeding).await?;
     let result = async {
+        head = match cache.read(source, pin.manifest_id).await? {
+            Some(m) => m.clone(),
+            None => {
+                return Err(PassError::Restart(
+                    "the pin's own manifest already vanished".into(),
+                ));
+            }
+        };
+        let diff = diff_against_watermark(source, &head, watermark.as_ref(), cache).await?;
+        let work = plan_work(copier, dest, &diff, seeding).await?;
         let copied = copy_under_pin(copier, &work, &mut pin, source).await?;
         // A pass whose pin lapses restarts instead of committing.
         if pin.lapsed() {
             return Err(PassError::Restart("pin lapsed before commit".into()));
         }
         // 5. Commit under the pin.
-        commit(source, dest, &diff, &head, copied).await
+        commit(source, dest, &diff, &head, copied, true).await
     }
     .await;
     // 6. Unpin. The deletion writes one more source manifest; the next
@@ -322,8 +323,11 @@ async fn commit(
     diff: &Diff,
     head: &VersionedManifest,
     copied: Copied,
+    pinned: bool,
 ) -> Result<PassOutcome, PassError> {
     let mut committed = 0;
+    let boundary = (!pinned)
+        .then(|| ObjectStoreBoundaryObject::new(&dest.path, dest.store.clone(), "manifest"));
     for &id in diff.closure.manifests.keys() {
         if diff.present_manifests.contains(&id) {
             continue;
@@ -341,6 +345,21 @@ async fn commit(
             }
             Err(e) => return Err(e.into()),
         };
+        // A pinless pass holds no source pin to guard its objects against
+        // target prune once a rival advances the target past `head`. Check
+        // the target boundary before landing a stale manifest.
+        if let Some(boundary) = &boundary {
+            match boundary.check(MonotonicId::new(head.id())).await {
+                Ok(()) => {}
+                Err(TransactionalObjectError::ObjectVersionExists) => {
+                    return Err(PassError::Restart(format!(
+                        "destination already advanced past manifest {}",
+                        head.id()
+                    )));
+                }
+                Err(e) => return Err(MirrorError::TxnObject(e).into()),
+            }
+        }
         let to = object_path(dest, &layout::manifest_rel(id));
         match dest
             .store
@@ -622,5 +641,65 @@ mod tests {
         }
         let value = std::fs::read_to_string(dir.path().join("gc/manifest.boundary")).unwrap();
         assert_eq!(value, "63");
+    }
+
+    /// A delayed pinless commit must restart rather than land a stale
+    /// manifest once another pass has already advanced the target boundary
+    /// to or past its head.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pinless_commit_restarts_when_target_boundary_passed_head() {
+        use object_store::memory::InMemory;
+        use object_store::path::Path as StorePath;
+        use std::sync::Arc;
+
+        let source = DatabaseHandle::from_parts(
+            "memory:///src",
+            Arc::new(InMemory::new()),
+            StorePath::from("src"),
+        );
+        let dest = DatabaseHandle::from_parts(
+            "memory:///dst",
+            Arc::new(InMemory::new()),
+            StorePath::from("dst"),
+        );
+        let db = slatedb::Db::builder(source.path.clone(), source.store.clone())
+            .with_settings(slatedb::config::Settings {
+                compactor_options: None,
+                garbage_collector_options: None,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        db.put(b"k", b"v").await.unwrap();
+        db.flush_with_options(slatedb::config::FlushOptions {
+            flush_type: slatedb::config::FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let head = source.admin.read_manifest(None).await.unwrap().unwrap();
+        let mut cache = ManifestCache::default();
+        let diff = diff_against_watermark(&source, &head, None, &mut cache)
+            .await
+            .unwrap();
+
+        // Simulate a rival pass having already committed head + 1 and
+        // advanced the target boundary to `head.id()`.
+        advance_target_boundary(&dest, head.id() + 1).await.unwrap();
+
+        let err = commit(&source, &dest, &diff, &head, Copied::default(), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PassError::Restart(_)));
+        assert!(
+            dest.admin
+                .read_manifest(Some(head.id()))
+                .await
+                .unwrap()
+                .is_none(),
+            "stale pinless manifest must not be written past the boundary"
+        );
     }
 }

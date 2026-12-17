@@ -2290,3 +2290,534 @@ async fn closure_oracle_skips_source_retired_checkpoint_dangles() {
         "a live checkpoint's missing support must be flagged"
     );
 }
+
+/// Regression: prune reads Guard 1 (source closure) and Guard 2 (pin floor)
+/// from one consistent source manifest snapshot, so Guard 2 can never fail
+/// open independently of Guard 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn prune_guards_share_one_source_read_and_fail_closed() {
+    let clock = TestClock::new(chrono::Utc::now());
+    let source_store = TestStore::in_memory();
+    let source = handle(source_store.clone(), "memory:///src", "src");
+    let dest_store = TestStore::in_memory_at(clock.clone());
+    let dest = handle(dest_store.clone(), "memory:///dst", "dst");
+    let settings = ResolvedMirrorTarget {
+        keep: Some(Duration::from_secs(60)),
+        min_age: Duration::from_secs(300),
+        ..target_settings()
+    };
+    seed(&source, 1).await;
+    mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap();
+
+    // Active pin checkpoint + staged object older than min_age.
+    let pin = source
+        .admin
+        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+            lifetime: Some(Duration::from_secs(3600)),
+            source: None,
+            name: Some(pass::pin_name("dr")),
+        })
+        .await
+        .unwrap();
+    let staged_rel = layout::compacted_rel("00000000000000000STAGED001");
+    dest.store
+        .put(&layout::object_path(&dest, &staged_rel), "staged".into())
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(6 * 3600));
+
+    // Only one source manifest LIST is needed for both guards (not a
+    // second read_latest_manifest via list_checkpoints).
+    let lists_before = source_store.counters().count(Op::List);
+    let report = mirror::prune::prune_at(&source, &dest, "dr", &settings, clock.now())
+        .await
+        .unwrap();
+    assert!(report.data_deletion_ran);
+    assert_eq!(
+        source_store.counters().count(Op::List) - lists_before,
+        1,
+        "Guard 1 and Guard 2 must share a single source manifest read"
+    );
+    dest.store
+        .get(&layout::object_path(&dest, &staged_rel))
+        .await
+        .expect("staged object survives while pin stands");
+
+    // If reading the source fails on any operation, data deletion stops
+    // completely (never failing open with floor = None).
+    source_store.fail_all_terminal(Op::Get);
+    let report = mirror::prune::prune_at(&source, &dest, "dr", &settings, clock.now())
+        .await
+        .unwrap();
+    source_store.heal();
+    assert!(!report.data_deletion_ran);
+    assert_eq!(report.deleted_objects, 0);
+    dest.store
+        .get(&layout::object_path(&dest, &staged_rel))
+        .await
+        .expect("staged object survives when source read fails");
+    source.admin.delete_checkpoint(pin.id).await.unwrap();
+}
+
+/// Regression: rclone treats `--files-from` as a filter and exits zero even
+/// when listed source objects are missing. Sleet must verify every listed
+/// object landed at the destination before committing any manifest.
+#[tokio::test(flavor = "multi_thread")]
+async fn rclone_copier_refuses_to_commit_when_rclone_skips_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    // Stub rclone that mimics rclone silently skipping a missing source
+    // file and exiting zero.
+    let stub = dir.path().join("rclone");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\n\
+         # Exit 0 without copying anything.\n\
+         exit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let source = DatabaseHandle::open(&format!("file://{}", src_dir.display())).unwrap();
+    let dest = DatabaseHandle::open(&format!("file://{}", dst_dir.display())).unwrap();
+    seed(&source, 2).await;
+
+    let settings = ResolvedMirrorTarget {
+        copier: CopierKind::Rclone,
+        ..target_settings()
+    };
+    let err = mirror::sync_pass(
+        &source,
+        &dest,
+        "dr",
+        &settings,
+        Some(stub.to_str().unwrap()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, mirror::MirrorError::Stalled { .. }),
+        "expected Stalled after repeated missing-object restarts, got {err:?}"
+    );
+    assert!(
+        dest.admin.read_manifest(None).await.unwrap().is_none(),
+        "no manifest may commit when rclone skipped data objects"
+    );
+    assert_no_live_pins(&source, "dr").await;
+}
+
+/// Regression: if `plan_work` fails after `Pin::create`, the pass must
+/// still delete the pin checkpoint instead of leaking it for
+/// `checkpoint_lifetime`.
+#[tokio::test(flavor = "multi_thread")]
+async fn pin_is_deleted_when_post_pin_planning_fails() {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Fails the Nth LIST on the wrapped store (1-indexed) with a terminal
+    /// error so we can deterministically fail the post-pin `plan_work` call.
+    #[derive(Debug)]
+    struct FailNthList {
+        inner: Arc<dyn ObjectStore>,
+        fail_on: usize,
+        lists: AtomicUsize,
+    }
+    impl std::fmt::Display for FailNthList {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailNthList")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for FailNthList {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<StorePath>>,
+        ) -> BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            use futures::StreamExt;
+            let n = self.lists.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.fail_on {
+                return futures::stream::once(async {
+                    Err(object_store::Error::NotSupported {
+                        source: "injected post-pin list failure".into(),
+                    })
+                })
+                .boxed();
+            }
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    let source = handle(Arc::new(InMemory::new()), "memory:///src", "src");
+    seed(&source, 2).await;
+
+    // For seeding + CopierKind::External on dest:
+    // LIST 1 = dest.admin.read_manifest(None)
+    // LIST 2 = pre-pin plan_work (list_compacted)
+    // Pin::create runs on source
+    // LIST 3 = post-pin plan_work (list_compacted) -> injected error
+    let dest_store = Arc::new(FailNthList {
+        inner: Arc::new(InMemory::new()),
+        fail_on: 3,
+        lists: AtomicUsize::new(0),
+    });
+    let dest = handle(dest_store, "memory:///dst", "dst");
+    let settings = ResolvedMirrorTarget {
+        copier: CopierKind::External,
+        ..target_settings()
+    };
+
+    let err = mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, mirror::MirrorError::Store(_)), "{err:?}");
+    assert_no_live_pins(&source, "dr").await;
+}
+
+/// Regression: a database path containing characters like `~` (which
+/// `Path::from` percent-encodes but `slatedb-txn-obj` leaves unencoded in
+/// `manifest/` and `gc/`) mirrors, prunes, and restores cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn mirror_handles_tilde_in_database_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("~team").join("src");
+    let dst_dir = dir.path().join("~team").join("dst");
+    let restored_dir = dir.path().join("~team").join("restored");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::create_dir_all(&restored_dir).unwrap();
+
+    let source = DatabaseHandle::open(&format!("file://{}", src_dir.display())).unwrap();
+    let dest = DatabaseHandle::open(&format!("file://{}", dst_dir.display())).unwrap();
+    let restored = DatabaseHandle::open(&format!("file://{}", restored_dir.display())).unwrap();
+    seed(&source, 2).await;
+
+    assert!(
+        layout::max_manifest_id(&source).await.unwrap().is_some(),
+        "manifest listing must see SlateDB manifests under ~ paths"
+    );
+
+    let outcome = mirror::sync_pass(&source, &dest, "dr", &target_settings(), None)
+        .await
+        .unwrap();
+    assert!(outcome.committed);
+    mirror::sync_pass(&source, &dest, "dr", &target_settings(), None)
+        .await
+        .unwrap();
+    assert_mirrored(&source, &dest).await;
+    assert_closure_complete(&source, &dest).await;
+
+    // Restore from the ~-path mirror and open as a live database.
+    mirror::restore(&dest, &restored, RestorePoint::Latest)
+        .await
+        .unwrap();
+    let db = slatedb::Db::builder(restored.path.clone(), restored.store.clone())
+        .with_settings(slatedb::config::Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    assert!(db.get(b"key-0-0").await.unwrap().is_some());
+    db.close().await.unwrap();
+}
+
+/// Regression: a delayed stale manifest landing below `latest` with a fresh
+/// `LastModified` after its data objects were already pruned must not be
+/// kept as a restore point for `keep`, and `restore` must refuse incomplete
+/// manifests before writing anything to the destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn prune_drops_incomplete_resurrected_manifest_and_restore_refuses_it() {
+    use futures::TryStreamExt;
+    let clock = TestClock::new(chrono::Utc::now());
+    let source = handle(Arc::new(InMemory::new()), "memory:///src", "src");
+    let dest_store = TestStore::in_memory_at(clock.clone());
+    let dest = handle(dest_store.clone(), "memory:///dst", "dst");
+    let settings = ResolvedMirrorTarget {
+        keep: Some(Duration::from_secs(3600)),
+        min_age: Duration::from_secs(60),
+        ..target_settings()
+    };
+
+    // Epoch 1 at the source, synced to dest.
+    seed(&source, 1).await;
+    mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap();
+    let early = dest.admin.read_manifest(None).await.unwrap().unwrap();
+    let early_bytes = dest
+        .store
+        .get(&layout::object_path(
+            &dest,
+            &layout::manifest_rel(early.id()),
+        ))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    // Advance past keep, write Epoch 2 and compact source SSTs away so
+    // Epoch 1's SST is no longer needed by the latest manifest.
+    clock.advance(Duration::from_secs(2 * 3600));
+    seed(&source, 2).await;
+    mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &dest, "dr", &settings, None)
+        .await
+        .unwrap();
+
+    // Simulate Epoch 1's exclusive SST already pruned, and a stale task
+    // resurrecting `early` with a fresh LastModified (< keep).
+    let latest = dest.admin.read_manifest(None).await.unwrap().unwrap();
+    let latest_objs = layout::manifest_objects(&latest);
+    let early_objs = layout::manifest_objects(&early);
+    // Drop one SST exclusive to early if any, otherwise drop a synthetic
+    // missing SST by picking any early SST not in latest; if source kept
+    // all L0s, delete one SST from dest only after updating latest via
+    // source compaction or verify directly on an incomplete manifest.
+    let victim = early_objs
+        .compacted
+        .difference(&latest_objs.compacted)
+        .next()
+        .cloned();
+    // Run source compaction if L0s weren't yet compacted so early has an
+    // exclusive SST.
+    let victim = match victim {
+        Some(v) => v,
+        None => {
+            // Write a synthetic earlier manifest referencing a missing SST,
+            // or compact source; deleting an SST only early references is
+            // simplest after a real compaction.
+            let mut coord = sleet::config::ResolvedServices::default().coordinator;
+            coord.poll_interval = Duration::from_millis(50);
+            coord.scheduler.min_compaction_sources = 2;
+            let mut workers = sleet::config::ResolvedServices::default().workers;
+            workers.compactions_poll_interval = Duration::from_millis(50);
+            let tok = tokio_util::sync::CancellationToken::new();
+            let c_tok = tok.clone();
+            let w_tok = tok.clone();
+            let src_c = handle(source.store.clone(), "memory:///src", "src");
+            let src_w = handle(source.store.clone(), "memory:///src", "src");
+            let c = tokio::spawn(async move {
+                sleet::services::run_coordinator(&src_c, &coord, c_tok).await
+            });
+            let w =
+                tokio::spawn(
+                    async move { sleet::services::run_workers(&src_w, &workers, w_tok).await },
+                );
+            poll_until("source compacts", || async {
+                let m = source.admin.read_manifest(None).await.ok().flatten()?;
+                (!m.compacted().is_empty()).then_some(())
+            })
+            .await;
+            tok.cancel();
+            let _ = c.await;
+            let _ = w.await;
+            for cp in source.admin.list_checkpoints(None).await.unwrap() {
+                source.admin.delete_checkpoint(cp.id).await.unwrap();
+            }
+            mirror::sync_pass(&source, &dest, "dr", &settings, None)
+                .await
+                .unwrap();
+            mirror::sync_pass(&source, &dest, "dr", &settings, None)
+                .await
+                .unwrap();
+            let latest2 = dest.admin.read_manifest(None).await.unwrap().unwrap();
+            let latest2_objs = layout::manifest_objects(&latest2);
+            early_objs
+                .compacted
+                .difference(&latest2_objs.compacted)
+                .next()
+                .expect("compaction retired at least one early L0 SST")
+                .clone()
+        }
+    };
+
+    // Delete early's retired SST, then re-PUT early with fresh LastModified.
+    dest.store
+        .delete(&layout::object_path(&dest, &layout::compacted_rel(&victim)))
+        .await
+        .unwrap();
+    dest.store
+        .put(
+            &layout::object_path(&dest, &layout::manifest_rel(early.id())),
+            early_bytes.into(),
+        )
+        .await
+        .unwrap();
+
+    // Restore explicitly targeting the incomplete manifest must refuse
+    // before writing anything to the destination.
+    let scratch = handle(Arc::new(InMemory::new()), "memory:///scratch", "scratch");
+    let err = mirror::restore(&dest, &scratch, RestorePoint::Manifest(early.id()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, mirror::MirrorError::NoRestorePoint { .. }),
+        "{err:?}"
+    );
+    let leftovers: Vec<_> = scratch
+        .store
+        .list(Some(&scratch.path))
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(leftovers.is_empty(), "refused restore wrote {leftovers:?}");
+
+    // Prune must delete the incomplete non-latest manifest even though its
+    // LastModified is younger than `keep`.
+    let report = mirror::prune::prune_at(&source, &dest, "dr", &settings, clock.now())
+        .await
+        .unwrap();
+    assert!(report.deleted_manifests > 0);
+    assert!(
+        dest.admin
+            .read_manifest(Some(early.id()))
+            .await
+            .unwrap()
+            .is_none(),
+        "incomplete resurrected manifest must be pruned"
+    );
+}
+
+/// Regression: `restore --at <timestamp>` must skip closure-support or
+/// incomplete manifests and pick the newest valid restore point at or
+/// before the timestamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_at_timestamp_skips_incomplete_support_manifests() {
+    let source = handle(Arc::new(InMemory::new()), "memory:///src", "src");
+    let backup = handle(Arc::new(InMemory::new()), "memory:///bak", "bak");
+
+    // Epoch 1: valid restore point in backup.
+    seed(&source, 1).await;
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    let valid_point = backup
+        .admin
+        .read_manifest(None)
+        .await
+        .unwrap()
+        .unwrap()
+        .id();
+
+    // Epoch 2 with a checkpoint whose support manifest we then delete from
+    // the backup, making the newer manifest non-restorable (like a
+    // closure-support manifest with dangling history).
+    let snap = source
+        .admin
+        .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+            lifetime: None,
+            source: None,
+            name: Some("pinned".into()),
+        })
+        .await
+        .unwrap();
+    seed(&source, 1).await;
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    mirror::sync_pass(&source, &backup, "backup", &target_settings(), None)
+        .await
+        .unwrap();
+    backup
+        .store
+        .delete(&layout::object_path(
+            &backup,
+            &layout::manifest_rel(snap.manifest_id),
+        ))
+        .await
+        .unwrap();
+
+    // Timestamp restore skips the broken newer manifest and restores the
+    // earlier valid restore point.
+    let dest = handle(Arc::new(InMemory::new()), "memory:///restored", "restored");
+    let outcome = mirror::restore(&backup, &dest, RestorePoint::Time(chrono::Utc::now()))
+        .await
+        .unwrap();
+    assert!(
+        outcome.manifest_id <= valid_point,
+        "expected an earlier valid restore point <= {valid_point}, got {}",
+        outcome.manifest_id
+    );
+    let db = slatedb::Db::builder(dest.path.clone(), dest.store.clone())
+        .with_settings(slatedb::config::Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    assert!(db.get(b"key-0-0").await.unwrap().is_some());
+    db.close().await.unwrap();
+}
